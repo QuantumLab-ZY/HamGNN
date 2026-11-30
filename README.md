@@ -24,6 +24,7 @@ Getting Started with HamGNN: [Online Documentation](https://hamgnn.readthedocs.i
   - [Training Mode Classification](#training-mode-classification)
   - [Training Commands](#training-commands)
   - [Key Configuration Item Descriptions](#key-configuration-item-descriptions)
+  - [Optimizer Selection](#optimizer-selection)
   - [Training Monitoring](#training-monitoring)
 - [6. Model Prediction Operations](#6-model-prediction-operations)
   - [Preparation Before Prediction](#preparation-before-prediction)
@@ -339,6 +340,33 @@ This restores optimizer, scheduler, epoch, and global-step state. Use
        #k_path: null # Generate random k-points
    ```
 
+### Optimizer Selection
+HamGNN uses **AdamW** by default (`use_muon: false` and `use_spectral_hybrid: false`). Two optional hybrid optimizers are available under `optim_params`:
+
+- **Muon + AdamW**: Set `use_muon: true`. Eligible matrix parameters use Muon with `muon_lr`; the remaining parameters use AdamW with `lr`.
+- **Spectral-hybrid + AdamW**: Set `use_spectral_hybrid: true`. Eligible matrix parameters use a streaming low-rank momentum basis, with periodic reweighting of directions based on agreement between the current gradient and a lagged gradient average. The spectral group uses `spectral_lr`; the remaining parameters use AdamW with `lr`.
+
+Both hybrid optimizers share the same name-based parameter split: trainable tensors with at least two dimensions are eligible unless their names contain `embedding`, `radial`, `basis`, `output_module`, `norm`, or `bias`. One-dimensional tensors and excluded parameters use AdamW. Spectral-hybrid also falls back to AdamW for matrices with a side shorter than two.
+
+To enable Spectral-hybrid, add the following settings to the existing `optim_params` section:
+
+```yaml
+optim_params:
+  lr: 0.0032                 # AdamW group learning rate
+  use_muon: false
+  use_spectral_hybrid: true
+  spectral_lr: 0.02          # Spectral group learning rate
+  spectral_rank: 32          # 0 = full rank
+  spectral_period: 4         # Reweight every 4 optimizer steps
+  spectral_metric: false     # Optional gradient signal-to-noise metric
+```
+
+These learning rates are starting points; tune them for the dataset and training stage. See the [optimizer parameter table](#optim_params-optimizer-parameters) for defaults. The streaming basis is refreshed at each optimizer step; `spectral_period` controls only the reweighting interval.
+
+The two optimizer switches are mutually exclusive; enabling both raises a `ValueError`. Spectral-hybrid requires no additional dependencies beyond the existing HamGNN environment and supports the standard `setup.precision: 32` and `64` settings. Its AdamW group does not use AMSGrad.
+
+Each hybrid optimizer keeps both parameter groups in one optimizer object, so the existing `ReduceLROnPlateau` scheduler manages both learning rates. To resume the same optimizer, use `setup.resume: true` with its checkpoint and matching optimizer settings; Spectral-hybrid saves its step counter to preserve the reweighting phase. When switching optimizer types, load model weights with `setup.load_from_checkpoint: true` and `setup.resume: false` to initialize a new optimizer instead of restoring the previous optimizer state.
+
 ### Training Monitoring
 Use TensorBoard to monitor the training process:
 ```bash
@@ -523,7 +551,14 @@ This section provides detailed explanations of the parameter modules and paramet
 ### optim_params (Optimizer Parameters)
 | Parameter | Type | Description | Default/Recommended Value |
 |-----|-----|------|-------------|
-| `lr` | float | Learning rate | `0.01` (primary training), `0.0001` (secondary training) |
+| `lr` | float | Learning rate for all parameters with default AdamW, or for the AdamW group with either hybrid optimizer | `0.01` (primary training), `0.0001` (secondary training) |
+| `use_muon` | boolean | Enable Muon + AdamW; mutually exclusive with `use_spectral_hybrid` | `false` |
+| `muon_lr` | float | Learning rate for the Muon group when `use_muon` is enabled | `0.02` |
+| `use_spectral_hybrid` | boolean | Enable Spectral-hybrid + AdamW; mutually exclusive with `use_muon` | `false` |
+| `spectral_lr` | float | Learning rate for the spectral group | `0.02` |
+| `spectral_rank` | integer | Streaming basis rank, capped at the smaller matrix dimension; `0` selects full rank | `32` |
+| `spectral_period` | integer | Reweight spectral directions every N optimizer steps; intervening steps use unit weights | `4` |
+| `spectral_metric` | boolean | Rescale rows and columns using gradient signal-to-noise estimates before constructing the spectral basis | `false` |
 | `lr_decay` | float | Learning rate decay factor | `0.5` |
 | `lr_patience` | integer | Number of epochs to wait before triggering learning rate decay | `5` |
 | `gradient_clip_val` | float | Gradient clipping value | `0.0` (no clipping) |
