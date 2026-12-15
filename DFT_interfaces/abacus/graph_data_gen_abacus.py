@@ -30,6 +30,7 @@ from read_abacus import (
     select_structure_for_matrices,
 )
 from build_graph_from_coordinates import build_graph, compute_graph_difference, find_inverse_edge_index
+from h0_graph import check_h0lite_case, fast_h0_graph, h0lite_log, restore_cartesian_lattice
 from utils import *
 
 ################################ Input Parameters ##############################
@@ -45,6 +46,7 @@ RADIUS_SCALE_FACTOR = 1.0
 
 # Flag to skip DFT Hamiltonian (useful for generating graphs for testing)
 SKIP_DFT_HAMILTONIAN = False
+FAST_H0 = False
 
 # Paths for input and output data
 # Base directories containing SCF calculations (each dir has OUT.ABACUS/ with
@@ -110,8 +112,8 @@ def _parse_abacus_scf_log(log_content: str, scf_log_path: str) -> tuple[float, i
 def parse_args():
     parser = argparse.ArgumentParser(description='Generate graph data from ABACUS SCF calculations')
     parser.add_argument('--data-dirs', nargs='+', type=str, required=True,
-                       help=('Case directories containing INPUT and one OUT.ABACUS with the completed '
-                             'SCF log, ordinary H when required, and matching H0/S0 matrices'))
+                       help=('Case directories containing INPUT and OUT.ABACUS with H0/S0 and '
+                             'a completed SCF log or standalone H0Lite export'))
     parser.add_argument('--graph-data-folder', type=str, default=DEFAULT_GRAPH_DATA_FOLDER,
                        help='Output folder for graph data. LMDB is the default output format.')
     parser.add_argument('--output-format', choices=('lmdb', 'npz', 'both'), default=DEFAULT_OUTPUT_FORMAT,
@@ -134,6 +136,9 @@ def parse_args():
                        help='Scale applied to the ABACUS orbital radius when expanding H0 graph edges.')
     parser.add_argument('--skip-dft-hamiltonian', action='store_true', default=SKIP_DFT_HAMILTONIAN,
                        help='Use H0 as H and omit the ordinary SCF Hamiltonian target.')
+    parser.add_argument('--fast-h0', action='store_true',
+                       help='Pack scalar 3.11 H0Lite graphs with the optional C++ reader. '
+                            'Requires --skip-dft-hamiltonian.')
     parser.add_argument('--max-scf-iterations', type=int, default=MAX_SCF_SKIP,
                        help='Reject SCF outputs whose final ELEC iteration is at least this value.')
     parser.add_argument('--overwrite', action='store_true',
@@ -143,6 +148,9 @@ def parse_args():
 
 def build_runtime_config(parsed_args):
     data_dirs = parsed_args.data_dirs
+    fast_h0 = getattr(parsed_args, 'fast_h0', False)
+    if fast_h0 and not parsed_args.skip_dft_hamiltonian:
+        raise ValueError('--fast-h0 requires --skip-dft-hamiltonian')
     if parsed_args.radius_scale <= 0:
         raise ValueError('--radius-scale must be positive')
     if parsed_args.max_scf_iterations <= 0:
@@ -160,6 +168,7 @@ def build_runtime_config(parsed_args):
         'nao_max': parsed_args.nao_max,
         'radius_scale': parsed_args.radius_scale,
         'skip_dft_hamiltonian': parsed_args.skip_dft_hamiltonian,
+        'fast_h0': fast_h0,
         'max_scf_iterations': parsed_args.max_scf_iterations,
         'scf_output_dirs': scf_output_dirs,
         'input_file_paths': [os.path.join(d, 'INPUT') for d in data_dirs],
@@ -170,7 +179,7 @@ def configure_runtime(runtime_config):
     global DATA_DIRS, GRAPH_DATA_FOLDER, OUTPUT_FORMAT
     global NUM_PROCESSES, WORKER_THREADS, POOL_CHUNKSIZE, LMDB_COMMIT_INTERVAL, IF_HAMNET
     global SCF_OUTPUT_DIRS, INPUT_FILE_PATHS
-    global RADIUS_SCALE_FACTOR, SKIP_DFT_HAMILTONIAN, MAX_SCF_SKIP
+    global RADIUS_SCALE_FACTOR, SKIP_DFT_HAMILTONIAN, FAST_H0, MAX_SCF_SKIP
 
     DATA_DIRS = runtime_config['data_dirs']
     GRAPH_DATA_FOLDER = runtime_config['graph_data_folder']
@@ -183,6 +192,9 @@ def configure_runtime(runtime_config):
     configure_basis(runtime_config['nao_max'])
     RADIUS_SCALE_FACTOR = runtime_config['radius_scale']
     SKIP_DFT_HAMILTONIAN = runtime_config['skip_dft_hamiltonian']
+    FAST_H0 = runtime_config.get('fast_h0', False)
+    if FAST_H0 and (not SKIP_DFT_HAMILTONIAN or SOC_ENABLED):
+        raise ValueError('Fast H0 graphs require scalar inference without a DFT target')
     MAX_SCF_SKIP = runtime_config['max_scf_iterations']
     SCF_OUTPUT_DIRS = runtime_config['scf_output_dirs']
     INPUT_FILE_PATHS = runtime_config['input_file_paths']
@@ -221,6 +233,8 @@ def resolve_num_processes(requested_num_processes: int, total_tasks: int) -> int
     available_cpu_count = get_available_cpu_count()
     if requested_num_processes <= 0:
         requested_num_processes = available_cpu_count
+        if FAST_H0:
+            requested_num_processes //= max(1, WORKER_THREADS)
     return max(1, min(requested_num_processes, available_cpu_count, max(1, total_tasks)))
 
 
@@ -708,6 +722,9 @@ def generate_graph(task: tuple) -> tuple:
 
     # Read completion, energy, and SCF iteration data.
     try:
+        standalone = SKIP_DFT_HAMILTONIAN and not os.path.exists(scf_log_path)
+        if standalone:
+            scf_log_path = str(h0lite_log(scf_path))
         with open(scf_log_path, 'r') as f:
             log_content = f.read().strip()
         if SKIP_DFT_HAMILTONIAN:
@@ -743,6 +760,8 @@ def generate_graph(task: tuple) -> tuple:
         h0_sparse = ABACUSHS(str(matrix_paths['h0']))
         h_sparse = None if SKIP_DFT_HAMILTONIAN else ABACUSHS(str(matrix_paths['h']))
         s_sparse = ABACUSHS(str(matrix_paths['s0']))
+        if standalone or FAST_H0:
+            check_h0lite_case(h0_sparse, s_sparse, INPUT_FILE_PATHS[idx])
     except Exception as e:
         print(
             f"Error resolving Hamiltonian or overlap matrices for scf_path={scf_path}: "
@@ -757,7 +776,13 @@ def generate_graph(task: tuple) -> tuple:
         other_matrices = (
             (s_sparse,) if SKIP_DFT_HAMILTONIAN else (h0_sparse, s_sparse)
         )
+        log_cell = crystal.cell
+        if h0_sparse.csr_file.format_version == 'hcontainer-3.11':
+            restore_cartesian_lattice(crystal, log_content, INPUT_FILE_PATHS[idx])
         crystal = select_structure_for_matrices(crystal, primary_matrix, *other_matrices)
+        if primary_matrix.csr_file.format_version == 'legacy-3.10':
+            # Retain legacy SCF geometry after checking any 3.11 auxiliary headers.
+            crystal.cell = log_cell
         lattice = crystal.cell
         atomic_numbers = crystal.atomic_numbers.astype(int)
 
@@ -797,29 +822,29 @@ def generate_graph(task: tuple) -> tuple:
 
     # Read hopping and overlap parameters
     try:
-        # Generate graphs for Hamiltonian and overlap
-        graph_h0 = h0_sparse.getGraph(crystal, graph={}, isH=True, isSOC=SOC_ENABLED)
-        graph_h0 = generate_expanded_graph_h0(
-            atomic_numbers,
-            lattice,
-            crystal.positions,
-            graph_h0,
-            soc_enabled=SOC_ENABLED,
-            radius_type='abacus',
-            radius_scale=RADIUS_SCALE_FACTOR,
-        )
-        if SKIP_DFT_HAMILTONIAN:
-            graph_h = graph_h0
+        if FAST_H0:
+            edge_index, inv_edge_idx, cell_shift, nbr_shift, H0, S = fast_h0_graph(
+                crystal, h0_sparse, s_sparse, BASIS_DEF, NAO_MAX, RADIUS_SCALE_FACTOR,
+                min(max(1, WORKER_THREADS), get_available_cpu_count()),
+            )
+            pos = crystal.positions
+            H = H0.copy()  # Preserve independent H and H0 storage in inference graphs.
         else:
-            graph_h = h_sparse.getGraph(crystal, graph=graph_h0, isH=True, calcRcut=True, isSOC=SOC_ENABLED, skip=True)
-        graph_s = s_sparse.getGraph(crystal, graph=graph_h, skip=True, isSOC=SOC_ENABLED)
-
-        # Extract graph properties
-        pos = graph_h['pos']
-        edge_index = graph_h['edge_index']
-        inv_edge_idx = graph_h['inv_edge_idx']
-        nbr_shift = graph_h['nbr_shift']
-        cell_shift = graph_h['cell_shift']
+            graph_h0 = h0_sparse.getGraph(crystal, graph={}, isH=True, isSOC=SOC_ENABLED)
+            graph_h0 = generate_expanded_graph_h0(
+                atomic_numbers, lattice, crystal.positions, graph_h0, soc_enabled=SOC_ENABLED,
+                radius_type='abacus', radius_scale=RADIUS_SCALE_FACTOR,
+            )
+            if SKIP_DFT_HAMILTONIAN:
+                graph_h = graph_h0
+            else:
+                graph_h = h_sparse.getGraph(crystal, graph=graph_h0, isH=True, calcRcut=True, isSOC=SOC_ENABLED, skip=True)
+            graph_s = s_sparse.getGraph(crystal, graph=graph_h, skip=True, isSOC=SOC_ENABLED)
+            pos = graph_h['pos']
+            edge_index = graph_h['edge_index']
+            inv_edge_idx = graph_h['inv_edge_idx']
+            nbr_shift = graph_h['nbr_shift']
+            cell_shift = graph_h['cell_shift']
 
         # Close file handles
         h0_sparse.close()
@@ -840,7 +865,7 @@ def generate_graph(task: tuple) -> tuple:
                 graph_h0, graph_h, graph_s, atomic_numbers, BASIS_DEF, NAO_MAX,
                 use_soc=SOC_ENABLED,
             )
-        else:
+        elif not FAST_H0:
             H, H0, S = generate_hamiltonian_and_overlap(
                 graph_h0, graph_h, graph_s, atomic_numbers, BASIS_DEF, NAO_MAX,
                 use_soc=SOC_ENABLED,

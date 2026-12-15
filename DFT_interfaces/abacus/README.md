@@ -10,8 +10,8 @@ finite values, and single-geometry ownership.
 Both versions use the same graph-generator CLI. A legacy ordinary H keeps the
 historical geometry source, `running_scf.log`. When the ordinary H is a 3.11
 HContainer CSR, its embedded lattice, species/counts, and direct coordinates
-are authoritative; the log remains necessary for energy, orbital, and
-pseudopotential-valence metadata.
+are authoritative. Training uses the SCF log for energy, orbitals and
+pseudopotential valences. Inference can also use a fresh H0Lite export alone.
 
 ## Matrix files
 
@@ -26,7 +26,7 @@ H0/S0 are resolved directly from the corresponding versioned filenames:
   `data-S0R-sparse_SPIN0.csr`
 - ABACUS 3.11: `h0rs1_nao.csr` and `s0r_nao.csr`
 
-Ordinary H and H0/S0 must all be located in the same case `OUT.ABACUS`
+When required, ordinary H must be located with H0/S0 in the same case `OUT.ABACUS`
 directory. Separate SCF and H0 roots are not supported. If both generations of
 one required matrix are present, the input is ambiguous and is rejected.
 
@@ -55,9 +55,8 @@ python DFT_interfaces/abacus/graph_data_gen_abacus.py \
   --worker-threads 1
 ```
 
-Each case must contain `INPUT` plus one `OUT.ABACUS` holding the completed
-`running_scf.log`, the ordinary H when required, and the matching H0/S0
-outputs. Only this co-located layout is accepted.
+Each training case must contain `INPUT` plus one `OUT.ABACUS` holding the
+completed `running_scf.log`, ordinary H, and matching H0/S0 outputs.
 
 No version flag is needed: `data-HR-sparse_SPIN0.csr` selects the legacy 3.10
 geometry path, while `hrs1_nao.csr` (or one unambiguous `hrs1g*_nao.csr`)
@@ -80,3 +79,51 @@ mean holes and negative values mean added electrons.
 
 Current H0 export and graph generation cover scalar `nspin=1`, non-SOC
 targets only.
+
+## Inference from a structure without SCF
+
+Use the [standalone H0Lite build](abacus_H0_export/README.md) with an LCAO
+case, its declared NC pseudopotentials and orbitals, and `gamma_only 0`.
+Run these commands from the repository root in the HamGNN environment.
+The example uses one eight-CPU allocation and a 27-slot basis.
+
+```bash
+/path/to/abacus_h0 /path/case --cpus-per-task 8
+python DFT_interfaces/abacus/build_fast_h0.py build_ext --inplace
+python DFT_interfaces/abacus/graph_data_gen_abacus.py \
+  --data-dirs /path/case --graph-data-folder /path/graphs \
+  --skip-dft-hamiltonian --fast-h0 --nao-max 27 \
+  --num-processes 1 --worker-threads 8 --output-format lmdb
+```
+
+- `--skip-dft-hamiltonian` puts H0 in the H fields and sets total energy to
+  zero. These are inference placeholders. Training still requires ordinary
+  H and its converged SCF log. Use the same H0 definition as the model
+  (default T + Vnl, optionally `--with-vl` during export).
+- With no `running_scf.log`, keep the original `INPUT`, `STRU`, both regular
+  H0Lite CSR files, `get_H0-v311-strict.json` and its local
+  `get_H0-v311-h0lite-provenance/<run-id>/running_h0lite.log`. The completed
+  export supplies species, orbital counts and UPF valences. Charge still
+  follows `nelec` and `nelec_delta` in `INPUT`. Older exports may lack
+  valences. Use their matching SCF log or regenerate in a fresh case with
+  revision `h0lite-v311-native-fft-20261215` or later.
+- For Cartesian logs with six-digit lattice vectors the consistency check
+  can use the full-precision vectors from the case's STRU, provided every
+  component rounds back to the logged value. The position tolerance and
+  the geometry used in the graph stay unchanged.
+- `--fast-h0` is optional and requires `--skip-dft-hamiltonian`. It accepts
+  real scalar 3.11 H0Lite text CSR with 32-bit indices, ordered columns and
+  unique translations. It maps both files and packs the padded H0/S0 rows
+  directly. Omit it to use the Python converter, including for legacy files.
+  Choose `--nao-max` to match the model's orbital layout for every element.
+- Build once per Python environment using a C++17 compiler (tested with GCC
+  10.5), setuptools and the pybind11 headers included in PyTorch. No CUDA
+  toolchain is required. For multiple cases keep workers × threads within the
+  CPU allocation. With `--fast-h0 --num-processes 0` the automatic process
+  count accounts for `--worker-threads`.
+
+Run the synthetic differential tests after building the reader.
+
+```bash
+python -m unittest discover -s DFT_interfaces/abacus/tests -v
+```
