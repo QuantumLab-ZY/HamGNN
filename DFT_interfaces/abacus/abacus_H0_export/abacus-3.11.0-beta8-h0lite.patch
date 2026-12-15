@@ -357,15 +357,37 @@ index 1e1db87..b1d8084 100644
      /**
       * @brief Overwrites the content of a LCAO_Orbitals object (e.g. ORB)
 diff --git a/source/source_basis/module_nao/two_center_integrator.cpp b/source/source_basis/module_nao/two_center_integrator.cpp
-index 436f388..8b855f4 100644
 --- a/source/source_basis/module_nao/two_center_integrator.cpp
 +++ b/source/source_basis/module_nao/two_center_integrator.cpp
-@@ -1,3 +1,4 @@
+@@ -1,14 +1,38 @@
++// Modified 2026-12-15 by HamGNN H0Lite contributors for per-pair reuse.
 +// Modified 2026-09-06 by HamGNN H0Lite contributors: explicit table interpolation.
  #include "source_basis/module_nao/two_center_integrator.h"
  
  #include "source_base/vector3.h"
-@@ -9,6 +10,10 @@ TwoCenterIntegrator::TwoCenterIntegrator():
+ #include "source_base/ylm.h"
+ 
++#ifdef H0LITE_STANDALONE_PAIR_CACHE
++#include <atomic>
++
++namespace
++{
++// Each thread retains just its most recent atom pair. Storage scales with
++// the tabulated basis, independently of the number of atoms or images.
++struct PairValues
++{
++    unsigned long long table = 0;
++    int type1 = -1, type2 = -1;
++    ModuleBase::Vector3<double> displacement;
++    std::vector<std::vector<double>> harmonics;
++    std::vector<std::vector<double>> radial;
++};
++}
++#endif
++
+ TwoCenterIntegrator::TwoCenterIntegrator():
+     is_tabulated_(false),
+     op_('\0')
  {
  }
  
@@ -376,16 +398,90 @@ index 436f388..8b855f4 100644
  void TwoCenterIntegrator::tabulate(const RadialCollection& bra,
                                     const RadialCollection& ket,
                                     const char op,
+@@ -18,6 +42,14 @@
+     op_ = op;
+     table_.build(bra, ket, op, nr, cutoff);
+     RealGauntTable::instance().build(std::max(bra.lmax(), ket.lmax()));
++#ifdef H0LITE_STANDALONE_PAIR_CACHE
++    static std::atomic<unsigned long long> next_id{1};
++    table_id_ = next_id.fetch_add(1, std::memory_order_relaxed);
++    bra_nzeta_ = bra.nzeta_max();
++    ket_nzeta_ = ket.nzeta_max();
++    bra_lmax_ = bra.lmax();
++    ket_lmax_ = ket.lmax();
++#endif
+     is_tabulated_ = true;
+ }
+ 
+@@ -62,6 +94,58 @@
+             "Hessian computation not supported for l1+l2 > 6");
+     }
+ 
++#ifdef H0LITE_STANDALONE_PAIR_CACHE
++    if (out && !grad_out && !hess_out)
++    {
++        static thread_local PairValues pair;
++        if (pair.table != table_id_ || pair.type1 != itype1 || pair.type2 != itype2
++            || pair.displacement.x != vR.x || pair.displacement.y != vR.y || pair.displacement.z != vR.z)
++        {
++            if (pair.table != table_id_)
++            {
++                pair.harmonics.resize(bra_lmax_ + ket_lmax_ + 1);
++                pair.radial.resize(size_t(bra_lmax_ + 1) * bra_nzeta_ * (ket_lmax_ + 1) * ket_nzeta_);
++                pair.table = table_id_;
++            }
++            for (auto& v : pair.harmonics) v.clear();
++            for (auto& v : pair.radial) v.clear();
++            pair.type1 = itype1;
++            pair.type2 = itype2;
++            pair.displacement = vR;
++        }
++
++        const int bottom = std::abs(l1 - l2);
++        const int top = l1 + l2;
++        auto& ylm = pair.harmonics[top];
++        if (ylm.empty())
++        {
++            ylm.resize((top + 1) * (top + 1));
++            ModuleBase::Ylm::rl_sph_harm(top, vR[0], vR[1], vR[2], ylm);
++        }
++        const size_t bra = size_t(l1) * bra_nzeta_ + izeta1;
++        auto& radial = pair.radial[(bra * (ket_lmax_ + 1) + l2) * ket_nzeta_ + izeta2];
++        if (radial.empty())
++        {
++            radial.resize(top + 1);
++            for (int l = bottom; l <= top; l += 2)
++                table_.lookup(itype1, l1, izeta1, itype2, l2, izeta2, l, R, &radial[l], nullptr, nullptr);
++        }
++        // Only the radial lookup and solid harmonics are independent of
++        // m1,m2. Keep the native Gaunt factors and summation order.
++        int sign = (l1 - l2 - bottom) % 4 == 0 ? 1 : -1;
++        for (int l = bottom; l <= top; l += 2)
++        {
++            for (int m = -l; m <= l; ++m)
++            {
++                const double G = RealGauntTable::instance()(l1, l2, l, m1, m2, m);
++                *out += sign * G * radial[l] * ylm[ylm_index(l, m)];
++            }
++            sign = -sign;
++        }
++        return;
++    }
++#endif
++
+     // unit vector along R
+     ModuleBase::Vector3<double> uR = (R == 0.0 ? ModuleBase::Vector3<double>(0., 0., 1.) : vR / R);
+ 
 diff --git a/source/source_basis/module_nao/two_center_integrator.h b/source/source_basis/module_nao/two_center_integrator.h
-index 285ffe8..6f72888 100644
 --- a/source/source_basis/module_nao/two_center_integrator.h
 +++ b/source/source_basis/module_nao/two_center_integrator.h
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,5 @@
++// Modified 2026-12-15 by HamGNN H0Lite contributors for per-pair reuse.
 +// Modified 2026-09-06 by HamGNN H0Lite contributors: explicit table interpolation.
  #ifndef TWO_CENTER_INTEGRATOR_H_
  #define TWO_CENTER_INTEGRATOR_H_
  
-@@ -35,6 +36,7 @@ class TwoCenterIntegrator
+@@ -35,6 +37,7 @@
  {
    public:
      TwoCenterIntegrator();
@@ -393,6 +489,22 @@ index 285ffe8..6f72888 100644
      TwoCenterIntegrator(const TwoCenterIntegrator&) = delete;
      TwoCenterIntegrator& operator=(const TwoCenterIntegrator&) = delete;
  
+@@ -127,6 +130,15 @@
+     char op_;
+     TwoCenterTable table_;
+ 
++#ifdef H0LITE_STANDALONE_PAIR_CACHE
++    // A unique identity for each tabulation, even when an address is reused.
++    unsigned long long table_id_ = 0;
++    int bra_nzeta_ = 0;
++    int ket_nzeta_ = 0;
++    int bra_lmax_ = 0;
++    int ket_lmax_ = 0;
++#endif
++
+     /*!
+      * @brief Returns the index of (l,m) in the array of spherical harmonics.
+      *
 diff --git a/source/source_basis/module_nao/two_center_table.cpp b/source/source_basis/module_nao/two_center_table.cpp
 index d2ef6fb..a59cf5a 100644
 --- a/source/source_basis/module_nao/two_center_table.cpp
@@ -670,18 +782,227 @@ index c938bdb..5d458f9 100644
  
    private:
      /**
+diff --git a/source/source_lcao/module_operator_lcao/ekinetic.cpp b/source/source_lcao/module_operator_lcao/ekinetic.cpp
+--- a/source/source_lcao/module_operator_lcao/ekinetic.cpp
++++ b/source/source_lcao/module_operator_lcao/ekinetic.cpp
+@@ -1,3 +1,4 @@
++// Modified 2026-12-15 by HamGNN H0Lite contributors for mixed basis sizes.
+ #include "ekinetic.h"
+ 
+ #include "source_base/timer.h"
+@@ -112,8 +113,12 @@
+ 
+     const Parallel_Orbitals* paraV = this->HR_fixed->get_atom_pair(0).get_paraV();
+ #ifdef _OPENMP
++#ifdef H0LITE_ABACUS_COMMIT
++#pragma omp parallel for schedule(dynamic, 1)
++#else
+ #pragma omp parallel for
+ #endif
++#endif
+     for (int iat1 = 0; iat1 < this->ucell->nat; iat1++)
+     {
+         auto tau1 = ucell->get_tau(iat1);
+diff --git a/source/source_lcao/module_operator_lcao/nonlocal.cpp b/source/source_lcao/module_operator_lcao/nonlocal.cpp
+--- a/source/source_lcao/module_operator_lcao/nonlocal.cpp
++++ b/source/source_lcao/module_operator_lcao/nonlocal.cpp
+@@ -1,3 +1,4 @@
++// Modified 2026-12-15 by HamGNN H0Lite contributors to share orbital projections.
+ #include "nonlocal.h"
+ #include "operator_fs_utils.h"
+ #include "source_base/timer.h"
+@@ -9,6 +10,140 @@
+ #include <unordered_set>
+ #endif
+ 
++#if defined(H0LITE_ABACUS_COMMIT) && !defined(__MPI)
++#include "source_base/tool_quit.h"
++#include <type_traits>
++
++namespace
++{
++// H0Lite uses set_serial and npol=1, so both axes contain every orbital
++// in local order. Each periodic image has its own projection.
++void add_serial_nonlocal(const UnitCell& cell,
++                         const Parallel_Orbitals& orbitals,
++                         const TwoCenterIntegrator& integrator,
++                         const std::vector<AdjacentAtomInfo>& neighbors,
++                         hamilt::HContainer<double>& matrix)
++{
++    struct Coupling
++    {
++        int left, right;
++        double value;
++    };
++    struct Projection
++    {
++        int atom, n;
++        std::vector<double> coeff; // [projector][orbital]
++    };
++    struct Image
++    {
++        int center, ad;
++    };
++
++    std::vector<std::vector<Coupling>> couplings(cell.ntype);
++    std::vector<size_t> required(cell.ntype, 0);
++    for (int type = 0; type < cell.ntype; ++type)
++    {
++        auto& pp = cell.atoms[type].ncpp;
++        // Keep the native sparse list, including off-diagonal terms.
++        for (int k = 0; k < pp.non_zero_count_soc[0]; ++k)
++        {
++            const int left = pp.index1_soc[0][k];
++            const int right = pp.index2_soc[0][k];
++            const double* d = nullptr;
++            pp.get_d(0, left, right, d);
++            couplings[type].push_back({left, right, *d});
++            required[type] = std::max(required[type], size_t(std::max(left, right)) + 1);
++        }
++    }
++
++    std::vector<std::vector<Projection>> projections(cell.nat);
++    std::vector<std::vector<Image>> rows(cell.nat);
++    for (int center = 0; center < cell.nat; ++center)
++    {
++        if (couplings[cell.iat2it[center]].empty()) continue;
++        const auto& adj = neighbors[center];
++        projections[center].resize(adj.adj_num + 1);
++        for (int ad = 0; ad <= adj.adj_num; ++ad)
++        {
++            const int atom = cell.itia2iat(adj.ntype[ad], adj.natom[ad]);
++            rows[atom].push_back({center, ad});
++            auto& entry = projections[center][ad];
++            entry.atom = atom;
++            entry.n = orbitals.get_nrow_atom(atom);
++        }
++    }
++
++#pragma omp parallel for schedule(dynamic, 1)
++    for (int center = 0; center < cell.nat; ++center)
++    {
++        const int type = cell.iat2it[center];
++        const auto& adj = neighbors[center];
++        std::vector<std::vector<double>> nlm;
++        for (size_t ad = 0; ad < projections[center].size(); ++ad)
++        {
++            auto& entry = projections[center][ad];
++            const int t = adj.ntype[ad];
++            const auto& atom = cell.atoms[t];
++            const auto displacement = (cell.get_tau(center) - adj.adjacent_tau[ad]) * cell.lat0;
++            for (int i = 0; i < entry.n; ++i)
++            {
++                const int m = atom.iw2m[i];
++                const int M = m % 2 == 0 ? -m / 2 : (m + 1) / 2;
++                integrator.snap(t, atom.iw2l[i], atom.iw2n[i], M, type, displacement, false, nlm);
++                if (i == 0)
++                {
++                    if (nlm[0].size() < required[type])
++                        ModuleBase::WARNING_QUIT("H0Lite", "Nonlocal projector index outside radial basis");
++                    entry.coeff.resize(nlm[0].size() * entry.n);
++                }
++                for (size_t p = 0; p < nlm[0].size(); ++p)
++                    entry.coeff[p * entry.n + i] = nlm[0][p];
++            }
++        }
++    }
++
++    // Each matrix row has one writer. Its image list is in the original
++    // center/ad1 order. Vectorize across columns, never across projectors.
++#pragma omp parallel for schedule(dynamic, 1)
++    for (int atom = 0; atom < cell.nat; ++atom)
++    {
++        std::vector<double> sums;
++        for (const Image& image : rows[atom])
++        {
++            const auto& terms = couplings[cell.iat2it[image.center]];
++            const auto& entries = projections[image.center];
++            const auto& boxes = neighbors[image.center].box;
++            const auto& a = entries[image.ad];
++            const auto& r1 = boxes[image.ad];
++            for (size_t ad2 = 0; ad2 < entries.size(); ++ad2)
++            {
++                const auto& b = entries[ad2];
++                const auto& r2 = boxes[ad2];
++                auto* block = matrix.find_matrix(atom, b.atom, r2.x - r1.x, r2.y - r1.y, r2.z - r1.z);
++                if (!block) continue;
++                double* out = block->get_pointer();
++                sums.resize(b.n);
++                for (int i = 0; i < a.n; ++i)
++                {
++                    std::fill(sums.begin(), sums.end(), 0.0);
++                    for (const auto& term : terms)
++                    {
++                        const double left = a.coeff[size_t(term.left) * a.n + i];
++                        const double* right = b.coeff.data() + size_t(term.right) * b.n;
++#pragma omp simd
++                        for (int j = 0; j < b.n; ++j)
++                            sums[j] += left * right[j] * term.value;
++                    }
++                    for (int j = 0; j < b.n; ++j) out[j] += sums[j];
++                    out += b.n;
++                }
++            }
++        }
++    }
++}
++}
++#endif
++
+ template <typename TK, typename TR>
+ hamilt::Nonlocal<hamilt::OperatorLCAO<TK, TR>>::Nonlocal(
+     HS_Matrix_K<TK>* hsk_in,
+@@ -122,6 +257,17 @@
+ 
+     const Parallel_Orbitals* paraV = this->HR_fixed->get_atom_pair(0).get_paraV();
+     const int npol = this->ucell->get_npol();
++#if defined(H0LITE_ABACUS_COMMIT) && !defined(__MPI)
++    if constexpr (std::is_same<TR, double>::value)
++    {
++        if (npol == 1)
++        {
++            add_serial_nonlocal(*ucell, *paraV, *intor_, adjs_all, *HR_fixed);
++            ModuleBase::timer::end("Nonlocal", "calculate_HR");
++            return;
++        }
++    }
++#endif
+     // 1. calculate <psi|beta> for each pair of atoms
+ #ifdef _OPENMP
+ #pragma omp parallel
+diff --git a/source/source_lcao/module_operator_lcao/overlap.cpp b/source/source_lcao/module_operator_lcao/overlap.cpp
+--- a/source/source_lcao/module_operator_lcao/overlap.cpp
++++ b/source/source_lcao/module_operator_lcao/overlap.cpp
+@@ -1,3 +1,4 @@
++// Modified 2026-12-15 by HamGNN H0Lite contributors for mixed basis sizes.
+ #include "overlap.h"
+ 
+ #include "source_base/timer.h"
+@@ -137,8 +138,12 @@
+     ModuleBase::TITLE("Overlap", "calculate_SR");
+     ModuleBase::timer::start("Overlap", "calculate_SR");
+ #ifdef _OPENMP
++#ifdef H0LITE_ABACUS_COMMIT
++#pragma omp parallel for schedule(dynamic, 8)
++#else
+ #pragma omp parallel for
+ #endif
++#endif
+     for (int iap = 0; iap < this->SR->size_atom_pairs(); ++iap)
+     {
+         hamilt::AtomPair<TR>& tmp = this->SR->get_atom_pair(iap);
 diff --git a/source/source_main/h0lite.cpp b/source/source_main/h0lite.cpp
 new file mode 100644
-index 0000000..8713f82
 --- /dev/null
 +++ b/source/source_main/h0lite.cpp
-@@ -0,0 +1,550 @@
+@@ -0,0 +1,566 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// Copyright (C) 2026 HamGNN H0Lite contributors (2004huwa).
-+// Modified ABACUS frontend, updated 2026-11-24; see licenses/H0Lite-NOTICE.txt.
++// Modified ABACUS frontend, updated 2026-12-15. See licenses/H0Lite-NOTICE.txt.
 +// A minimal H0/S0 frontend built from ABACUS numerical-orbital components.
 +
 +#include "source_main/h0lite_core.h"
++#include "source_main/h0lite_csr.h"
 +
 +#include "source_base/constants.h"
 +#include "source_base/global_variable.h"
@@ -722,7 +1043,9 @@ index 0000000..8713f82
 +#include <fstream>
 +#include <iomanip>
 +#include <iostream>
++#include <limits>
 +#include <memory>
++#include <sstream>
 +#include <stdexcept>
 +#include <string>
 +#include <sys/stat.h>
@@ -828,6 +1151,12 @@ index 0000000..8713f82
 +        }
 +        log << "Pseudopotential " << atom.label << ": " << path << " (" << atom.ncpp.nbeta
 +            << " projectors)\n";
++        // Graph readers need one UPF valence per species, in STRU order,
++        // even for a fresh case without an SCF log.
++        std::ostringstream valence;
++        valence << std::fixed << std::setprecision(std::numeric_limits<double>::max_digits10)
++                << atom.ncpp.zv;
++        log << "valence electrons = " << valence.str() << '\n';
 +    }
 +}
 +
@@ -852,8 +1181,15 @@ index 0000000..8713f82
 +    ModuleIO::UcellIO::write_ucell(output, &ucell);
 +    output << "\n";
 +    constexpr double sparse_threshold = 1.0e-10;
-+    hamilt::Output_HContainer<double> writer(&matrix, output, sparse_threshold, precision);
-+    writer.write();
++    if (precision >= 1 && precision <= 17 && std::fegetround() == FE_TONEAREST)
++    {
++        h0lite_csr::write(output, matrix, sparse_threshold, precision);
++    }
++    else
++    {
++        hamilt::Output_HContainer<double> writer(&matrix, output, sparse_threshold, precision);
++        writer.write();
++    }
 +    output.close();
 +    if (!output)
 +    {
@@ -1241,15 +1577,197 @@ index 0000000..aad1694
 +#include <string>
 +
 +int h0lite_run_core(const std::string& input, const std::string& output_dir, bool with_vl);
+diff --git a/source/source_main/h0lite_csr.h b/source/source_main/h0lite_csr.h
+new file mode 100644
+--- /dev/null
++++ b/source/source_main/h0lite_csr.h
+@@ -0,0 +1,178 @@
++// SPDX-License-Identifier: LGPL-3.0-or-later
++// Copyright (C) 2026 HamGNN H0Lite contributors (2004huwa), 2026-12-15.
++// Serial real HContainer only. Match output_hcontainer.cpp and sparse_matrix.cpp.
++#pragma once
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <cfenv>
++#include <cmath>
++#include <cstdio>
++#include <limits>
++#include <cstdint>
++#include <cstring>
++#include <map>
++#include <ostream>
++#include <string>
++#include <tuple>
++#include <vector>
++#include "source_hamilt/module_hcontainer/hcontainer.h"
++
++namespace h0lite_csr
++{
++template <typename Integer>
++inline void append_int(std::string& text, Integer v)
++{
++    char buf[32];
++    buf[0] = ' ';
++    text.append(buf, std::to_chars(buf + 1, buf + sizeof buf, v).ptr);
++}
++
++// Exact %.8e for the common range, using the integer significand of binary64.
++// No floating-point multiplication by a decimal scale, no double rounding.
++inline void append_value(std::string& text, double v, int precision)
++{
++#if defined(__SIZEOF_INT128__)
++    if (sizeof(double) != 8 || !std::numeric_limits<double>::is_iec559 ||
++        precision != 8 || !(std::abs(v) > 1e-10 && std::abs(v) < 1e8))
++#endif
++    {
++        // Called only for precision 1..17. Even -DBL_MAX fits.
++        char buf[64];
++        const int n = std::snprintf(buf, sizeof buf, " %.*e", precision, v);
++        text.append(buf, n);
++        return;
++    }
++#if defined(__SIZEOF_INT128__)
++    std::uint64_t bits;
++    std::memcpy(&bits, &v, sizeof bits);
++    const auto one = std::uint64_t{1} << 52;
++    const auto mantissa = one | (bits & (one - 1));
++    const int exponent = int((bits >> 52) & 2047) - 1023;
++    const int shift = 52 - exponent;
++    // floor(log10(2^exponent)) for each possible exponent, -34 ... 26.
++    // The mantissa can raise this by at most one. Compare before rounding.
++    // Use positive integer division (C++17 leaves negative shifts implementation-defined).
++    int e = (exponent * 78913 + (11 << 18)) / (1 << 18) - 11;
++    static constexpr auto pow10 = []{
++        std::array<std::uint64_t, 20> p{1};
++        for (int i = 1; i < 20; ++i) p[i] = p[i-1] * 10;
++        return p;
++    }();
++    using Wide = unsigned __int128;
++    Wide numerator = Wide(mantissa) * pow10[8-e];
++    if (numerator >= (Wide(1000000000) << shift))
++        numerator = Wide(mantissa) * pow10[8 - (++e)];
++    unsigned digits = numerator >> shift;
++    const Wide rem = numerator - (Wide(digits) << shift);
++    const Wide half = Wide(1) << (shift - 1);
++    digits += rem > half || (rem == half && (digits & 1));
++    if (digits == 1000000000) { digits = 100000000; ++e; }
++
++    char buf[16];
++    char* p = buf;
++    *p++ = ' ';
++    if (v < 0) *p++ = '-';
++    std::to_chars(p+1, p+10, digits);
++    p[0] = p[1];
++    p[1] = '.';
++    p[10] = 'e';
++    p[11] = e < 0 ? '-' : '+';
++    p[12] = '0' + std::abs(e)/10;
++    p[13] = '0' + std::abs(e)%10;
++    text.append(buf, p+14);
++#endif
++}
++
++using R = std::array<int, 3>;
++struct Block { int row, nr, col, nc; const double* data; };
++struct Text { std::string header, values, cols, rows; };
++
++inline void format(const R& r, std::vector<Block>& blocks, int n, double threshold, int precision, Text& buf)
++{
++    std::sort(blocks.begin(), blocks.end(), [](const Block& a, const Block& b) {
++        return std::tie(a.row, a.col) < std::tie(b.row, b.col);
++    });
++    buf.rows.reserve(9 * (size_t(n) + 1));
++    buf.values = " # CSR values";
++    buf.cols = " # CSR column indices";
++    buf.rows = " # CSR row pointers";
++    std::vector<size_t> rowptr(size_t(n) + 1, 0);
++    size_t nnz = 0;
++    for (size_t first = 0, end = 0; first < blocks.size(); first = end)
++    {
++        while (end < blocks.size() && blocks[end].row == blocks[first].row) ++end;
++        for (int i = 0; i < blocks[first].nr; ++i)
++        {
++            const size_t start = nnz;
++            for (size_t k = first; k < end; ++k)
++            {
++                const auto& b = blocks[k];
++                const double* row = b.data + size_t(i) * b.nc;
++                for (int j = 0; j < b.nc; ++j)
++                {
++                    if (!(std::abs(row[j]) > threshold)) continue;
++                    if (nnz % 6 == 0) buf.values += '\n';
++                    if (nnz % 16 == 0) buf.cols += '\n';
++                    append_value(buf.values, row[j], precision);
++                    append_int(buf.cols, b.col+j);
++                    ++nnz;
++                }
++            }
++            rowptr[blocks[first].row + i + 1] = nnz - start;
++        }
++    }
++    for (int x : r) append_int(buf.header, x);
++    append_int(buf.header, nnz);
++    buf.header += '\n';
++    buf.values += nnz ? "\n" : "\n\n";
++    buf.cols += nnz ? "\n" : "\n\n";
++    for (size_t i = 0; i < rowptr.size(); ++i)
++    {
++        if (i) rowptr[i] += rowptr[i-1];
++        if (i == 0 || (nnz && i % 16 == 0)) buf.rows += '\n';
++        append_int(buf.rows, rowptr[i]);
++    }
++    buf.rows += nnz ? "\n\n" : "\n";
++}
++
++inline void write(std::ostream& output, const hamilt::HContainer<double>& matrix, double threshold, int precision)
++{
++    output <<
++        " #----------------------------------------------------------------------#\n"
++        " #                               CSR Format                             #\n"
++        " # The outer loop corresponds to the number of Bravais lattice vectors. #\n"
++        " # The first line contains the index of the Bravais lattice vector      #\n"
++        " # (Rx, Ry, Rz), followed by the number of non-zero elements.           #\n"
++        " # The subsequent lines consist of three blocks of data, which are      #\n"
++        " # values, column indices, row pointers.                                #\n"
++        " #----------------------------------------------------------------------#\n\n";
++    // Each serial (atom_i,atom_j,R) submatrix is contiguous and disjoint.
++    std::map<R,std::vector<Block>> groups;
++    for (int i = 0; i < matrix.size_atom_pairs(); ++i)
++    {
++        const auto& pair = matrix.get_atom_pair(i);
++        for (int k = 0; k < pair.get_R_size(); ++k)
++        {
++            const auto r = pair.get_R_index(k);
++            const auto [v, data] = pair.get_matrix_values(k);
++            groups[{r.x,r.y,r.z}].push_back({v[0],v[1],v[2],v[3],data});
++        }
++    }
++    std::vector<decltype(groups)::iterator> jobs;
++    for (auto it = groups.begin(); it != groups.end(); ++it) jobs.push_back(it);
++    // Retain at most one formatted R block per worker. Only the ordered
++    // section touches the stream, in lexicographic translation order.
++    const int n = matrix.get_nbasis();
++#pragma omp parallel for ordered schedule(dynamic, 1)
++    for (size_t k = 0; k < jobs.size(); ++k)
++    {
++        Text t;
++        format(jobs[k]->first, jobs[k]->second, n, threshold, precision, t);
++#pragma omp ordered
++        {
++            output << t.header << t.values << t.cols << t.rows;
++        }
++    }
++}
++} // namespace h0lite_csr
 diff --git a/source/source_main/h0lite_frontend.cpp b/source/source_main/h0lite_frontend.cpp
 new file mode 100644
-index 0000000..fb66c20
 --- /dev/null
 +++ b/source/source_main/h0lite_frontend.cpp
-@@ -0,0 +1,1174 @@
+@@ -0,0 +1,1176 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// Copyright (C) 2026 HamGNN H0Lite contributors (2004huwa).
-+// Modified ABACUS frontend, updated 2026-11-24; see licenses/H0Lite-NOTICE.txt.
++// Modified ABACUS frontend, updated 2026-12-15. See licenses/H0Lite-NOTICE.txt.
 +// Case-oriented, dependency-free frontend for the standalone ABACUS H0Lite core.
 +
 +#include "source_main/h0lite_core.h"
@@ -1696,7 +2214,9 @@ index 0000000..fb66c20
 +        if (!words.empty() && lower(words.front()) != "input_parameters")
 +        {
 +            const std::string key = lower(words.front());
-+            if (key == "out_interval")
++            // Legacy output controls absent from the 3.11 registry. Neither
++            // affects construction of the overlap or the H0 operator.
++            if (key == "out_interval" || key == "out_bandgap")
 +            {
 +                data.removed_keys.push_back(key);
 +                continue;
@@ -2423,16 +2943,15 @@ index 0000000..fb66c20
 +}
 diff --git a/source/source_main/h0lite_licenses.h.in b/source/source_main/h0lite_licenses.h.in
 new file mode 100644
-index 0000000..d87062a
 --- /dev/null
 +++ b/source/source_main/h0lite_licenses.h.in
 @@ -0,0 +1,13 @@
-+// H0Lite template by HamGNN contributors (2004huwa), 2026-09-06.
++// H0Lite template by HamGNN contributors (2004huwa), updated 2026-12-15.
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// Generated at configure time. Do not edit the generated header.
 +#pragma once
 +
-+inline constexpr const char kH0LitePackageRevision[] = "h0lite-v311-native-fft-20261124";
++inline constexpr const char kH0LitePackageRevision[] = "h0lite-v311-native-fft-20261215";
 +inline constexpr const char kAbacusLicenseText[] = R"H0LABACUS(@H0LITE_ABACUS_LICENSE_TEXT@)H0LABACUS";
 +inline constexpr const char kGplLicenseText[] = R"H0LGPL(@H0LITE_GPL_LICENSE_TEXT@)H0LGPL";
 +inline constexpr const char kH0LiteNoticeText[] = R"H0LNOTICE(@H0LITE_NOTICE_TEXT@)H0LNOTICE";
@@ -3404,13 +3923,12 @@ index 0000000..f288702
 +<https://www.gnu.org/licenses/why-not-lgpl.html>.
 diff --git a/source/source_main/licenses/H0Lite-NOTICE.txt b/source/source_main/licenses/H0Lite-NOTICE.txt
 new file mode 100644
-index 0000000..ce0b408
 --- /dev/null
 +++ b/source/source_main/licenses/H0Lite-NOTICE.txt
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,48 @@
 +ABACUS H0Lite: modified ABACUS source, not an official ABACUS release
-+Package revision: h0lite-v311-native-fft-20261124
-+Modification date: 2026-11-24
++Package revision: h0lite-v311-native-fft-20261215
++Modification date: 2026-12-15
 +Modifications by: HamGNN H0Lite contributors (2004huwa)
 +Copyright (C) 2026 HamGNN H0Lite contributors for their additions.
 +
@@ -3427,6 +3945,9 @@ index 0000000..ce0b408
 +batch scheduling and Slurm sharding; static build and license embedding.
 +Numerical integration uses the ABACUS 3.11 native FFT two-center tables
 +and native nonlocal-projector coupling.
++The 2026-12-15 update reuses radial and angular terms and projector overlaps,
++balances orbital work and formats real-space CSR blocks in parallel.
++The log includes the UPF valence of each species for graph construction.
 +The previous imported ORB_gen_tables/ORB_table_phi/ORB_table_beta modules have
 +been removed; the separate historical 3.5.3 archive remains unchanged.
 +The trimmed package omits unused code and the optional MemCheckDeluxe debug

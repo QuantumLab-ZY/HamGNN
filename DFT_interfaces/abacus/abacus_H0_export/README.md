@@ -56,7 +56,7 @@ iteration and no diagonalization.
 
 ### FFT default and compatibility
 
-`h0lite-v311-native-fft-20261124` uses the native ABACUS 3.11 FFT two-center
+`h0lite-v311-native-fft-20261215` uses the native ABACUS 3.11 FFT two-center
 tables and native nonlocal projector couplings. This follows the FFT route
 enabled by default in CMake (`ENABLE_FFT_TWO_CENTER=ON`) in the ABACUS 3.5.3
 exporter shipped with HamGNN since its [September 2025 update](https://github.com/QuantumLab-ZY/HamGNN/commit/65b16478aa867225eaff661bf4add4b8e2ceb4ac).
@@ -79,7 +79,34 @@ switching generators. The archive builds with GCC 10.5.0, CMake 3.31.7 and
 static oneMKL 2024.2. Runtime tests passed with only basic glibc libraries
 dynamically linked.
 
+### Parallel matrix construction and output
+
+The December 2026 update reuses radial integrals and solid harmonics for
+the same table, species pair and displacement. It computes each orbital
+projection once per neighboring image and shares it across matrix rows.
+Storage follows the input basis and projector counts. Off-diagonal
+couplings and their original accumulation order are preserved.
+
+The writer formats translations in parallel and emits them in the original
+order, including empty blocks. It keeps entries with `abs(value) > 1e-10`.
+At the default precision of 8, compilers with 128-bit integers can round
+common binary64 values directly. Other values and precisions from 1 through 17 use
+standard scientific formatting. Other precision settings or non-default
+rounding modes use the original 3.11 writer. The INPUT keys `out_hsr` and
+`out_mat_hs2` retain their existing semantics. Use a fresh output directory
+when timing the update, as completed cases with a matching v4 marker can be reused.
+
+The two-center cache is enabled in the standalone package only. The full
+ABACUS developer patch leaves the shared DFT integrator unchanged.
+
+For graph construction without an SCF log, new exports record one UPF
+`valence electrons` value per species in STRU order in the archived `running_h0lite.log`.
+
 ### Running the exporter
+
+The 3.10 output-only keys `out_interval` and `out_bandgap` are not
+registered in 3.11. H0Lite skips them in its effective input, records
+their names in the completion marker and keeps the original INPUT intact.
 
 ```bash
 cd CASE
