@@ -1,6 +1,12 @@
 # ABACUS interface
 
-[中文使用说明](README_zh.md)
+[中文使用说明](README_zh.md) · [从结构直接预测 H(R)](INFERENCE_zh.md)
+
+**[Predict H(R) directly from structures](INFERENCE.md)** with `hamgnn_memory`.
+It takes ABACUS inputs, pseudopotentials, orbitals and a matching model,
+passing H₀, S₀ and the graph in memory. For an existing H₀/S₀ export use
+`hamgnn_from_abacus`. The inference guide includes CLI and Python examples,
+trajectory prefetch, resume checks and matrix layout.
 
 This interface accepts both legacy ABACUS 3.10 sparse matrices and the
 HContainer CSR format introduced in ABACUS 3.11. Matrix payloads are streamed
@@ -80,7 +86,7 @@ mean holes and negative values mean added electrons.
 Current H0 export and graph generation cover scalar `nspin=1`, non-SOC
 targets only.
 
-## Inference from a structure without SCF
+## Export CSR and build an inference dataset without SCF
 
 Use the [standalone H0Lite build](abacus_H0_export/README.md) with an LCAO
 case, its declared NC pseudopotentials and orbitals, and `gamma_only 0`.
@@ -103,7 +109,7 @@ python DFT_interfaces/abacus/graph_data_gen_abacus.py \
 - With no `running_scf.log`, keep the original `INPUT`, `STRU`, both regular
   H0Lite CSR files, `get_H0-v311-strict.json` and its local
   `get_H0-v311-h0lite-provenance/<run-id>/running_h0lite.log`. The completed
-  export supplies species, orbital counts and UPF valences. Charge still
+  export is preferred for species, orbital counts and UPF valences. Charge still
   follows `nelec` and `nelec_delta` in `INPUT`. Older exports may lack
   valences. Use their matching SCF log or regenerate in a fresh case with
   revision `h0lite-v311-native-fft-20261215` or later.

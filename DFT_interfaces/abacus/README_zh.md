@@ -1,7 +1,14 @@
-# ABACUS 图数据接口中文说明
+# ABACUS 图数据与哈密顿量推理
 
-当前入口用同一套命令处理 ABACUS 3.10 与 3.11 输出。修改集中在矩阵与
-结构读取层，训练图的数据字段和 3.10 调用方式保持不变。
+**[从结构直接预测 H(R)](INFERENCE_zh.md)** · [English](README.md)
+
+已有模型时，用 `hamgnn_memory` 从 `INPUT`、`STRU`、赝势和数值轨道直接预测。
+H₀、S₀ 和图在内存中传递，无需电子自洽计算。已有同帧 H₀/S₀ 文件时，
+可用 `hamgnn_from_abacus` 跳过导出。中文指南含命令行、Python、批量预取、
+断点续算及矩阵行序说明。
+
+以下说明介绍文件导出、图数据和训练标签。建图命令同时支持 ABACUS 3.10
+与 3.11 输出，训练图字段和 3.10 调用方式保持不变。
 
 ## 1. 目录约定
 
@@ -170,7 +177,7 @@ python DFT_interfaces/abacus/graph_data_gen_abacus.py \
   下导出器写出的两个普通文件 `h0rs1_nao.csr`、`s0r_nao.csr`，以及完成标记
   `get_H0-v311-strict.json` 和其对应的
   `get_H0-v311-h0lite-provenance/<run-id>/running_h0lite.log`。
-  归档日志提供物种、轨道数和 UPF 价电子数，电荷仍按 `INPUT` 中的
+  推理优先使用配套归档日志中的物种、轨道数和 UPF 价电子数，电荷仍按 `INPUT` 中的
   `nelec` 和 `nelec_delta` 计算。如果旧归档缺少价电子数，可用同帧
   原始 SCF 日志，或在新目录用 `h0lite-v311-native-fft-20261215` 及以后的版本重新导出。
 - 可选的 `--fast-h0` 需要同时使用 `--skip-dft-hamiltonian`。扩展直接从
