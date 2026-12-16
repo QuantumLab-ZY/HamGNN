@@ -30,7 +30,7 @@ from read_abacus import (
     select_structure_for_matrices,
 )
 from build_graph_from_coordinates import build_graph, compute_graph_difference, find_inverse_edge_index
-from h0_graph import check_h0lite_case, fast_h0_graph, h0lite_log, restore_cartesian_lattice
+from h0_graph import check_h0lite_case, fast_h0_graph, inference_log, restore_cartesian_lattice
 from utils import *
 
 ################################ Input Parameters ##############################
@@ -722,9 +722,9 @@ def generate_graph(task: tuple) -> tuple:
 
     # Read completion, energy, and SCF iteration data.
     try:
-        standalone = SKIP_DFT_HAMILTONIAN and not os.path.exists(scf_log_path)
-        if standalone:
-            scf_log_path = str(h0lite_log(scf_path))
+        if SKIP_DFT_HAMILTONIAN:
+            scf_log_path = str(inference_log(scf_path))
+        standalone = SKIP_DFT_HAMILTONIAN and os.path.basename(scf_log_path) != SCF_LOG_FILENAME
         with open(scf_log_path, 'r') as f:
             log_content = f.read().strip()
         if SKIP_DFT_HAMILTONIAN:

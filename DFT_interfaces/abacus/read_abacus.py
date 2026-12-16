@@ -462,39 +462,28 @@ class STRU:
         Args:
             fp (file): File pointer to read atomic data.
             line (str): Line read from the file containing atomic position info.
-            latconst (float): Lattice constant used for scaling.
         """
+
+        def record():
+            for row in fp:
+                value = row.split('//')[0].split('#')[0].strip()
+                if value:
+                    return value
+            raise ValueError("Truncated ATOMIC_POSITIONS")
+
         self.pos_type = line.strip().lower()
-        for is_ in range(len(self.num_orbitals)):
-            # element
-            while True:
-                line = fp.readline().split('//')[0].split('#')[0]
-                if line.strip() == '':
-                    continue
-                break
-            # mag
-            while True:
-                line = fp.readline().split('//')[0].split('#')[0]
-                if line.strip() == '':
-                    continue
-                break
-            # num
-            while True:
-                line = fp.readline().split('//')[0].split('#')[0]
-                if line.strip() == '':
-                    continue
-                na = int(line)
-                self.num_atoms_per_species.append(na)
-                break
-            # pos
-            ia = 0
-            while ia < na:
-                line = fp.readline().split('//')[0].split('#')[0]
-                if line.strip() == '':
-                    continue
-                tmp = line.split()
-                self.positions.append([float(tmp[0]), float(tmp[1]), float(tmp[2])])
-                ia += 1
+        for species in self.species:
+            label = record().split()[0]
+            if label != species:
+                raise ValueError(f"Expected {species} in ATOMIC_POSITIONS, found {label}")
+            record()  # initial magnetization
+            count = int(record())
+            if count < 1:
+                raise ValueError(f"Expected a positive atom count for {species}")
+            self.num_atoms_per_species.append(count)
+            for _ in range(count):
+                x, y, z = record().split()[:3]
+                self.positions.append([float(x), float(y), float(z)])
 
     def convert_to_cartesian(self) -> np.ndarray:
         """

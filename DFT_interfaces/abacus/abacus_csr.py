@@ -137,13 +137,14 @@ class ABACUSCSRFile:
             raise ValueError(f"invalid ABACUS 3.11 CSR dimensions: {self.path}")
         if not self.label or not self.nspin or not self.spin_index:
             raise ValueError(f"incomplete ABACUS 3.11 CSR metadata: {self.path}")
-        self.structure = self._parse_hcontainer_structure(structure_lines)
+        self.structure = self.parse_hcontainer_structure(structure_lines, self.path)
 
-    def _parse_hcontainer_structure(self, lines: Sequence[str]) -> CSRStructure:
+    @staticmethod
+    def parse_hcontainer_structure(lines: Sequence[str], path: Path) -> CSRStructure:
         """Parse the fixed unit-cell block written by ``UcellIO::write_ucell``."""
 
         if len(lines) < 8:
-            raise ValueError(f"incomplete ABACUS 3.11 CSR structure header: {self.path}")
+            raise ValueError(f"incomplete ABACUS 3.11 CSR structure header: {path}")
 
         lattice_name = lines[0]
         try:
@@ -152,34 +153,34 @@ class ABACUSCSRFile:
                 tuple(float(value) for value in line.split()) for line in lines[2:5]
             )
         except ValueError as exc:
-            raise ValueError(f"invalid lattice in ABACUS 3.11 CSR header: {self.path}") from exc
+            raise ValueError(f"invalid lattice in ABACUS 3.11 CSR header: {path}") from exc
         if (
             not math.isfinite(lattice_constant)
             or lattice_constant <= 0
             or any(len(vector) != 3 for vector in lattice_vectors)
             or any(not math.isfinite(value) for vector in lattice_vectors for value in vector)
         ):
-            raise ValueError(f"invalid lattice in ABACUS 3.11 CSR header: {self.path}")
+            raise ValueError(f"invalid lattice in ABACUS 3.11 CSR header: {path}")
 
         species = tuple(lines[5].split())
         try:
             atom_counts = tuple(int(value) for value in lines[6].split())
         except ValueError as exc:
-            raise ValueError(f"invalid atom counts in ABACUS 3.11 CSR header: {self.path}") from exc
+            raise ValueError(f"invalid atom counts in ABACUS 3.11 CSR header: {path}") from exc
         if not species or len(atom_counts) != len(species) or any(count <= 0 for count in atom_counts):
-            raise ValueError(f"invalid species/counts in ABACUS 3.11 CSR header: {self.path}")
+            raise ValueError(f"invalid species/counts in ABACUS 3.11 CSR header: {path}")
 
         coordinate_type = lines[7]
         if coordinate_type.lower() != "direct":
             raise ValueError(
                 f"unsupported coordinate type {coordinate_type!r} in ABACUS 3.11 CSR header: "
-                f"{self.path}"
+                f"{path}"
             )
         atom_count = sum(atom_counts)
         if len(lines) != 8 + atom_count:
             raise ValueError(
                 f"atom-position count mismatch in ABACUS 3.11 CSR header: expected "
-                f"{atom_count}, got {max(0, len(lines) - 8)} in {self.path}"
+                f"{atom_count}, got {max(0, len(lines) - 8)} in {path}"
             )
         try:
             direct_positions = tuple(
@@ -187,13 +188,13 @@ class ABACUSCSRFile:
             )
         except ValueError as exc:
             raise ValueError(
-                f"invalid atomic position in ABACUS 3.11 CSR header: {self.path}"
+                f"invalid atomic position in ABACUS 3.11 CSR header: {path}"
             ) from exc
         if (
             any(len(position) != 3 for position in direct_positions)
             or any(not math.isfinite(value) for position in direct_positions for value in position)
         ):
-            raise ValueError(f"invalid atomic position in ABACUS 3.11 CSR header: {self.path}")
+            raise ValueError(f"invalid atomic position in ABACUS 3.11 CSR header: {path}")
 
         return CSRStructure(
             lattice_name=lattice_name,

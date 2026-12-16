@@ -18,7 +18,7 @@ H0LITE_FILES = ("h0rs1_nao.csr", "s0r_nao.csr")
 
 
 def h0lite_log(output_dir):
-    """Locate the matching H0Lite log when there is no SCF calculation."""
+    """Locate the archived log for the H0Lite pair in this directory."""
     root = Path(output_dir)
     marker = root / "get_H0-v311-strict.json"
     if not marker.is_file():
@@ -34,6 +34,21 @@ def h0lite_log(output_dir):
     if not tag or tag == "..":
         raise ValueError(f"Invalid H0Lite archive in {marker}")
     return root / "get_H0-v311-h0lite-provenance" / tag / "running_h0lite.log"
+
+
+def inference_log(output_dir):
+    """Prefer the valences from the H0/S0 export even if an old SCF log is present."""
+    root = Path(output_dir)
+    scf = root / "running_scf.log"
+    if not scf.is_file():
+        return h0lite_log(root)
+    if (root / "get_H0-v311-strict.json").is_file() and all(
+            (root / name).is_file() for name in H0LITE_FILES):
+        archived = h0lite_log(root)
+        # Older exports lack valences and need their matching SCF log.
+        if archived.is_file() and "valence electrons" in archived.read_text(errors="replace"):
+            return archived
+    return scf
 
 
 def _check_scalar_pair(matrices):
@@ -119,6 +134,32 @@ def _geometry_edges(crystal, radius_scale):
     return np.ascontiguousarray(pairs, dtype=np.int32)
 
 
+def graph_layout(crystal, basis, nao_max, radius_scale):
+    """Return AO counts, padded indices and geometric edges for either H0Lite path."""
+    counts = np.repeat(crystal.num_orbitals, crystal.num_atoms_per_species).astype(np.int32)
+    # The reference mask uses flatnonzero, i.e. ascending padded AO slots.
+    slots = []
+    for z, count in zip(crystal.atomic_numbers, counts):
+        if z not in basis or len(basis[z]) != count:
+            raise ValueError(f"Z={z} has {count} orbitals incompatible with --nao-max {nao_max}")
+        slots.append(np.sort(basis[z]))
+    slots = np.concatenate(slots).astype(np.int32)
+    extra = _geometry_edges(crystal, radius_scale)
+    return counts, slots, extra
+
+
+def neighbor_shifts(crystal, shifts, native):
+    # Match getGraph's vector product for each translation and expand_graph's
+    # einsum for geometry-only additions, including in skew cells.
+    nbr = np.empty(shifts.shape, dtype=float)
+    if native:
+        starts = np.r_[0, np.flatnonzero(np.any(np.diff(shifts[:native], axis=0), axis=1)) + 1]
+        vectors = [shifts[i] @ crystal.cell for i in starts]
+        nbr[:native] = np.repeat(vectors, np.diff(np.r_[starts, native]), axis=0)
+    nbr[native:] = np.einsum("ni, ij -> nj", shifts[native:], crystal.cell)
+    return nbr
+
+
 def fast_h0_graph(crystal, h0, s0, basis, nao_max, radius_scale, threads):
     """Pack validated H0/S0 matrices into the scalar graph generator's layout."""
     try:
@@ -132,27 +173,12 @@ def fast_h0_graph(crystal, h0, s0, basis, nao_max, radius_scale, threads):
     matrices = (h0.csr_file, s0.csr_file)
     _check_scalar_pair(matrices)
 
-    counts = np.repeat(crystal.num_orbitals, crystal.num_atoms_per_species).astype(np.int32)
+    counts, slots, extra = graph_layout(crystal, basis, nao_max, radius_scale)
     if any(matrix.no_u != counts.sum() for matrix in matrices):
         raise ValueError("Matrix dimensions disagree with the number of orbitals")
-    # The reference mask uses flatnonzero, i.e. ascending padded AO slots.
-    slots = []
-    for z, count in zip(crystal.atomic_numbers, counts):
-        if z not in basis or len(basis[z]) != count:
-            raise ValueError(f"Z={z} has {count} orbitals incompatible with --nao-max {nao_max}")
-        slots.append(np.sort(basis[z]))
-    slots = np.concatenate(slots).astype(np.int32)
-    extra = _geometry_edges(crystal, radius_scale)
     bodies = [np.memmap(m.path, mode="r", dtype=np.uint8, offset=m._data_offset) for m in matrices]
     edge_index, shifts, inverse, h, s, native = read_pair(
         *bodies, h0.ncell_shift, s0.ncell_shift, counts, slots, extra, nao_max, ry2ha, threads)
 
-    # Match getGraph's vector product for each translation and expand_graph's
-    # einsum for geometry-only additions, including in skew cells.
-    nbr = np.empty(shifts.shape, dtype=float)
-    if native:
-        starts = np.r_[0, np.flatnonzero(np.any(np.diff(shifts[:native], axis=0), axis=1)) + 1]
-        vectors = [shifts[i] @ crystal.cell for i in starts]
-        nbr[:native] = np.repeat(vectors, np.diff(np.r_[starts, native]), axis=0)
-    nbr[native:] = np.einsum("ni, ij -> nj", shifts[native:], crystal.cell)
+    nbr = neighbor_shifts(crystal, shifts, native)
     return edge_index, inverse, shifts, nbr, h, s
