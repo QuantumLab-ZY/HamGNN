@@ -54,9 +54,20 @@ ABACUS 3.11. It reads an ordinary LCAO SCF case but evaluates only
 `H0=T+Vnl` and `S0`; `--with-vl` changes H0 to `T+Vnl+Vl`. It runs no SCF
 iteration and no diagonalization.
 
+### Direct inference without matrix files
+
+The same executable also provides a private worker for the HamGNN
+`DFT_interfaces/abacus/hamgnn_memory.py` client. Set `HAMGNN_H0_MEMORY`
+to the absolute path of the binary built above. Run the Python client in
+the model environment. It handles worker startup, frame boundaries and
+shutdown. Linux `memfd_create` and local Unix descriptor passing are required
+for this mode. Each graph owns its allocation. No H0/S0 or graph files
+are created. The normal export commands below continue to write CSR.
+Details and examples are in the parent ABACUS interface guide.
+
 ### FFT default and compatibility
 
-`h0lite-v311-native-fft-20261215` uses the native ABACUS 3.11 FFT two-center
+`h0lite-v311-memory-20261216-r3` uses the native ABACUS 3.11 FFT two-center
 tables and native nonlocal projector couplings. This follows the FFT route
 enabled by default in CMake (`ENABLE_FFT_TWO_CENTER=ON`) in the ABACUS 3.5.3
 exporter shipped with HamGNN since its [September 2025 update](https://github.com/QuantumLab-ZY/HamGNN/commit/65b16478aa867225eaff661bf4add4b8e2ceb4ac).

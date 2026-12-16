@@ -41,9 +41,19 @@ diagonalizations = 0
 Hartree、交换关联、DFT+U、EXX、DeePKS 等密度或电子态相关项始终不进入
 H0。
 
+### 从结构直接预测哈密顿量
+
+同一份可执行文件支持 CSR 导出和内存推理。要跳过矩阵和图文件，将
+`HAMGNN_H0_MEMORY` 设为编译得到的 `abacus_h0` 绝对路径，再从模型环境调用
+HamGNN 仓库的 `DFT_interfaces/abacus/hamgnn_memory.py`。工作进程由 Python
+管理，使用 Linux 的 `memfd_create` 和本机 Unix 文件描述符传递。每帧独立持有
+矩阵缓冲。长轨迹只复用兼容的数值轨道与双中心积分表，每帧重建邻域和矩阵。
+输入要求、模型配置和预取示例见上层 ABACUS 接口中文说明。下文的命令仍会
+正常导出 CSR 文件。
+
 ### FFT 默认路径与历史兼容性
 
-`h0lite-v311-native-fft-20261215` 使用 ABACUS 3.11 原生 FFT 两中心积分表
+`h0lite-v311-memory-20261216-r3` 使用 ABACUS 3.11 原生 FFT 两中心积分表
 和原生非局域投影子耦合。该积分路径与 HamGNN 自
 [2025 年 9 月更新](https://github.com/QuantumLab-ZY/HamGNN/commit/65b16478aa867225eaff661bf4add4b8e2ceb4ac)
 随附的 ABACUS 3.5.3 导出器的 CMake 默认配置一致

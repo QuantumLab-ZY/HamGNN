@@ -736,6 +736,56 @@ index c6d0249..d6f72bd 100644
  }
  
  /**
+diff --git a/source/source_io/module_output/ucell_io.cpp b/source/source_io/module_output/ucell_io.cpp
+--- a/source/source_io/module_output/ucell_io.cpp
++++ b/source/source_io/module_output/ucell_io.cpp
+@@ -5,8 +5,14 @@
+ 
+ namespace ModuleIO {
+ 
++// Shared by the text exporter and the standalone in-memory worker (2026-12-16).
+ void UcellIO::write_ucell(std::ofstream& ofs, const UnitCell* ucell)
+ {
++    write_ucell_stream(ofs, ucell);
++}
++
++void UcellIO::write_ucell_stream(std::ostream& ofs, const UnitCell* ucell)
++{
+     // write the UnitCell information
+     ofs << " " << ucell->latName << std::endl;
+     ofs << " " << ucell->lat0 * ModuleBase::BOHR_TO_A << std::endl;
+diff --git a/source/source_io/module_output/ucell_io.h b/source/source_io/module_output/ucell_io.h
+--- a/source/source_io/module_output/ucell_io.h
++++ b/source/source_io/module_output/ucell_io.h
+@@ -23,6 +23,9 @@
+      */
+     static void write_ucell(std::ofstream& ofs, const UnitCell* ucell);
+ 
++    // Share formatting with the H0Lite memory worker (2026-12-16).
++    static void write_ucell_stream(std::ostream& ofs, const UnitCell* ucell);
++
+     /**
+      * @brief Reads the unit cell information lines in a file.
+      *
+diff --git a/source/source_io/module_parameter/parameter.h b/source/source_io/module_parameter/parameter.h
+--- a/source/source_io/module_parameter/parameter.h
++++ b/source/source_io/module_parameter/parameter.h
+@@ -37,6 +37,15 @@
+     void set_pal_param(const int& myrank, const int& nproc, const int& nthread_per_proc);
+     // Set the start time
+     void set_start_time(const std::time_t& start_time);
++
++    // H0Lite memory worker, 2026-12-16. Keep the self-referencing views
++    // bound to this object. Do not let the previous frame's resolved
++    // electron count, band count or reset defaults enter a new INPUT.
++    void reset_for_h0lite_frame()
++    {
++        input = Input_para{};
++        sys = System_para{};
++    }
+   private:
+     friend class ModuleIO::ReadInput; // ReadInput read INPUT file and give the value to Parameter
+     friend class elecstate::ParamUpdater; // ParamUpdater updates Parameter values from atoms_info
 diff --git a/source/source_io/module_parameter/read_input.cpp b/source/source_io/module_parameter/read_input.cpp
 index b98254a..b8da1b2 100644
 --- a/source/source_io/module_parameter/read_input.cpp
@@ -995,14 +1045,16 @@ diff --git a/source/source_main/h0lite.cpp b/source/source_main/h0lite.cpp
 new file mode 100644
 --- /dev/null
 +++ b/source/source_main/h0lite.cpp
-@@ -0,0 +1,566 @@
+@@ -0,0 +1,679 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// Copyright (C) 2026 HamGNN H0Lite contributors (2004huwa).
-+// Modified ABACUS frontend, updated 2026-12-15. See licenses/H0Lite-NOTICE.txt.
++// Modified ABACUS frontend, updated 2026-12-16. See licenses/H0Lite-NOTICE.txt.
 +// A minimal H0/S0 frontend built from ABACUS numerical-orbital components.
 +
 +#include "source_main/h0lite_core.h"
 +#include "source_main/h0lite_csr.h"
++#include "source_main/h0lite_memory.h"
++#include "source_main/h0lite_stream.h"
 +
 +#include "source_base/constants.h"
 +#include "source_base/global_variable.h"
@@ -1069,6 +1121,7 @@ new file mode 100644
 +    std::string input;
 +    std::string output_dir;
 +    bool with_vl = false;
++    h0mem::Frame* memory = nullptr;
 +};
 +
 +std::string directory(std::string value)
@@ -1209,6 +1262,50 @@ new file mode 100644
 +    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
 +}
 +
++// Only the last basis is resident, even when a caller switches systems.
++// The cell, atom-specific UPF state, projectors, neighbours and matrices
++// are local to run() and are destroyed before the next request.
++struct Tables
++{
++    std::string key;
++    LCAO_Orbitals orbitals;
++    TwoCenterBundle two_center;
++};
++
++void fill_graph(h0mem::Frame& frame, const UnitCell& cell,
++                const hamilt::HContainer<double>& h, const hamilt::HContainer<double>& s)
++{
++    // Reuse the actual UcellIO formatter: the existing checkpoint sees
++    // a six-significant-digit lattice and 15-digit direct coordinates.
++    std::ostringstream geometry;
++    ModuleIO::UcellIO::write_ucell_stream(geometry, &cell);
++    GlobalV::ofs_running.flush();
++    h0mem::send_text(frame.socket, geometry.str());
++    struct Header { int32_t pad, nat, nao, extra; float scale; } hdr;
++    static_assert(sizeof(Header) == 20 && sizeof(int) == 4, "H0Lite layout ABI");
++    h0mem::read_bytes(frame.socket, &hdr, sizeof hdr);
++    if (hdr.nat != cell.nat || hdr.nao != h.get_nbasis() || hdr.extra < 0 || hdr.pad <= 0)
++        throw std::invalid_argument("incompatible layout returned by graph builder");
++    h0mem::Layout layout;
++    layout.pad = hdr.pad;
++    layout.ry2ha = hdr.scale;
++    auto read = [&](std::vector<int>& buffer, size_t n) {
++        buffer.resize(n);
++        h0mem::read_bytes(frame.socket, buffer.data(), n * sizeof(int));
++    };
++    read(layout.counts, hdr.nat);
++    read(layout.slots, hdr.nao);
++    read(layout.extra, size_t(hdr.extra) * 5);
++    const auto start = std::chrono::steady_clock::now();
++    frame.fd = h0mem::new_mapping();
++    auto result = h0mem::pack(frame.fd, h, s, PARAM.inp.out_hsr.at(1), layout);
++    frame.edges = result.edges;
++    frame.native = result.native;
++    frame.bytes = result.bytes;
++    frame.pack_us = std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now() - start).count();
++}
++
 +int run(const Config& config)
 +{
 +    const auto total_start = std::chrono::steady_clock::now();
@@ -1228,6 +1325,13 @@ new file mode 100644
 +            throw std::runtime_error("refusing to overwrite existing output: " + path);
 +        }
 +    }
++    if (config.memory)
++    {
++        PARAM.reset_for_h0lite_frame();
++        std::ostringstream defaults;
++        GlobalV::ofs_running.copyfmt(defaults);
++        GlobalV::ofs_warning.copyfmt(defaults);
++    }
 +    GlobalV::ofs_running.open(log_path);
 +    GlobalV::ofs_warning.open(warning_path);
 +    if (!GlobalV::ofs_running || !GlobalV::ofs_warning)
@@ -1245,6 +1349,10 @@ new file mode 100644
 +        = !PARAM.inp.out_mat_h_vl.empty() && PARAM.inp.out_mat_h_vl.front() != 0;
 +    const bool include_vl = config.with_vl || input_requests_vl;
 +    const char* active_contract = include_vl ? kVlContract : kContract;
++    if (config.memory && (include_vl != config.with_vl || PARAM.inp.stru_file != PARAM.globalv.global_in_stru))
++        throw std::runtime_error("requested H0 operator or STRU differs from resolved INPUT");
++    if (config.memory && PARAM.inp.out_element_info)
++        throw std::runtime_error("disable out_element_info for the in-memory graph worker");
 +
 +    if (PARAM.inp.basis_type != "lcao")
 +    {
@@ -1347,16 +1455,46 @@ new file mode 100644
 +                       PARAM.inp.init_wfc,
 +                       PARAM.inp.nbands);
 +
-+    LCAO_Orbitals orbitals;
-+    TwoCenterBundle two_center;
-+    two_center.build_orb(ucell.ntype, ucell.orbital_fn.data(), PARAM.inp.orbital_dir);
-+    two_center.to_LCAO_Orbitals(orbitals,
-+                                PARAM.inp.lcao_ecut,
-+                                PARAM.inp.lcao_dk,
-+                                PARAM.inp.lcao_dr,
-+                                PARAM.inp.lcao_rmax,
-+                                PARAM.inp.out_element_info,
-+                                PARAM.inp.cal_force);
++    static std::unique_ptr<Tables> cached;
++    std::unique_ptr<Tables> fresh;
++    std::string key;
++    if (config.memory)
++    {
++        // These are exactly the names opened by read_pseudopotentials and
++        // TwoCenterBundle::build_orb, after ABACUS directory processing.
++        for (int t = 0; t < ucell.ntype; ++t)
++            config.memory->add_dependency("pseudopotential", PARAM.inp.pseudo_dir + ucell.pseudo_fn[t]);
++        for (int t = 0; t < ucell.ntype; ++t)
++            config.memory->add_dependency("orbital", PARAM.inp.orbital_dir + ucell.orbital_fn[t]);
++        std::ostringstream resolved;
++        resolved << std::setprecision(17) << config.memory->basis_key << '\n'
++                 << PARAM.inp.lcao_ecut << ' ' << PARAM.inp.lcao_dk << ' '
++                 << PARAM.inp.lcao_dr << ' ' << PARAM.inp.lcao_rmax << ' '
++                 << PARAM.inp.pseudo_rcut << ' ' << PARAM.inp.soc_lambda << ' '
++                 << PARAM.inp.cal_force;
++        key = resolved.str();
++    }
++    const bool hit = config.memory && cached && cached->key == key;
++    if (!hit)
++    {
++        cached.reset();
++        fresh = std::make_unique<Tables>();
++        fresh->key = key;
++    }
++    auto& state = hit ? *cached : *fresh;
++    auto& orbitals = state.orbitals;
++    auto& two_center = state.two_center;
++    if (!hit)
++    {
++        two_center.build_orb(ucell.ntype, ucell.orbital_fn.data(), PARAM.inp.orbital_dir);
++        two_center.to_LCAO_Orbitals(orbitals,
++                                    PARAM.inp.lcao_ecut,
++                                    PARAM.inp.lcao_dk,
++                                    PARAM.inp.lcao_dr,
++                                    PARAM.inp.lcao_rmax,
++                                    PARAM.inp.out_element_info,
++                                    PARAM.inp.cal_force);
++    }
 +    auto* nonlocal_info = new LCAONonlocalInfo();
 +    nonlocal_info->setupNonlocal(ucell.ntype,
 +                                 ucell.atoms,
@@ -1367,8 +1505,13 @@ new file mode 100644
 +                                 PARAM.inp.lspinorb,
 +                                 PARAM.inp.nspin);
 +    ucell.infoNL.reset(nonlocal_info);
-+    two_center.build_beta(ucell.ntype, nonlocal_info->get_nonlocal().Beta);
-+    two_center.tabulate();
++    if (!hit)
++    {
++        two_center.build_beta(ucell.ntype, nonlocal_info->get_nonlocal().Beta);
++        two_center.tabulate();
++        if (config.memory) cached = std::move(fresh);
++    }
++    if (config.memory) config.memory->hit = hit;
 +    GlobalV::ofs_running << "numerical_backend: abacus-v311-native-fft\n"
 +                         << "nonlocal_projector_coupling: abacus-v311-native\n";
 +    const long long setup_ms = milliseconds(total_start);
@@ -1519,6 +1662,21 @@ new file mode 100644
 +                             << "vl_r_blocks_merged: " << vl_matrix.size_R_loop() << "\n";
 +    }
 +
++    if (config.memory)
++    {
++        fill_graph(*config.memory, ucell, kinetic_matrix, s0);
++        GlobalV::ofs_running << active_contract << "\n"
++                             << "basis_dimension: " << nlocal << "\n"
++                             << "setup_ms: " << setup_ms << "\n"
++                             << "matrix_ms: " << matrix_ms << "\n"
++                             << "vl_ms: " << vl_ms << "\n"
++                             << "pack_us: " << config.memory->pack_us << "\n"
++                             << "tables_reused: " << hit << "\n"
++                             << "total_ms: " << milliseconds(total_start) << "\nFinish Time\n";
++        GlobalV::ofs_running.close();
++        GlobalV::ofs_warning.close();
++        return 0;
++    }
 +    const auto h0_write_start = std::chrono::steady_clock::now();
 +    write_matrix(config.output_dir + "h0rs1_nao.csr", "H", ucell, kinetic_matrix, PARAM.inp.out_hsr.at(1));
 +    const long long h0_write_ms = milliseconds(h0_write_start);
@@ -1549,6 +1707,11 @@ new file mode 100644
 +
 +} // namespace
 +
++void h0mem::run_frame(const std::string& input, const std::string& output_dir, bool with_vl, Frame& frame)
++{
++    run(Config{input, directory(output_dir), with_vl, &frame});
++}
++
 +int h0lite_run_core(const std::string& input, const std::string& output_dir, const bool with_vl)
 +{
 +    Config config;
@@ -1564,24 +1727,41 @@ new file mode 100644
 +}
 diff --git a/source/source_main/h0lite_core.h b/source/source_main/h0lite_core.h
 new file mode 100644
-index 0000000..aad1694
 --- /dev/null
 +++ b/source/source_main/h0lite_core.h
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,27 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// Copyright (C) 2026 HamGNN H0Lite contributors (2004huwa).
-+// H0Lite core interface, updated 2026-09-06; see licenses/H0Lite-NOTICE.txt.
++// H0Lite core interface, updated 2026-12-16; see licenses/H0Lite-NOTICE.txt.
 +
 +#pragma once
 +
 +#include <string>
 +
 +int h0lite_run_core(const std::string& input, const std::string& output_dir, bool with_vl);
++
++// H0Lite private worker protocol, 2026-12-16. Local Unix socket, same host.
++namespace h0mem
++{
++struct Frame
++{
++    int socket;
++    int fd = -1;
++    std::string basis_key, dependencies;
++    void add_dependency(const std::string& kind, const std::string& path);
++    bool hit = false;
++    long long edges = 0, native = 0, bytes = 0, pack_us = 0;
++    ~Frame();
++};
++void send_text(int socket, const std::string& text);
++std::string receive_text(int socket);
++void run_frame(const std::string& input, const std::string& output_dir, bool with_vl, Frame& frame);
++}
 diff --git a/source/source_main/h0lite_csr.h b/source/source_main/h0lite_csr.h
 new file mode 100644
 --- /dev/null
 +++ b/source/source_main/h0lite_csr.h
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,198 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// Copyright (C) 2026 HamGNN H0Lite contributors (2004huwa), 2026-12-15.
 +// Serial real HContainer only. Match output_hcontainer.cpp and sparse_matrix.cpp.
@@ -1612,22 +1792,29 @@ new file mode 100644
 +    text.append(buf, std::to_chars(buf + 1, buf + sizeof buf, v).ptr);
 +}
 +
-+// Exact %.8e for the common range, using the integer significand of binary64.
-+// No floating-point multiplication by a decimal scale, no double rounding.
-+inline void append_value(std::string& text, double v, int precision)
++// Shared by CSR formatting and direct graph packing (2026-12-16).
++// Use the integer significand to avoid double rounding.
++#if defined(__SIZEOF_INT128__)
++struct Decimal8
 +{
-+#if defined(__SIZEOF_INT128__)
-+    if (sizeof(double) != 8 || !std::numeric_limits<double>::is_iec559 ||
-+        precision != 8 || !(std::abs(v) > 1e-10 && std::abs(v) < 1e8))
-+#endif
-+    {
-+        // Called only for precision 1..17. Even -DBL_MAX fits.
-+        char buf[64];
-+        const int n = std::snprintf(buf, sizeof buf, " %.*e", precision, v);
-+        text.append(buf, n);
-+        return;
-+    }
-+#if defined(__SIZEOF_INT128__)
++    unsigned digits;
++    int exponent;
++};
++
++inline constexpr auto powers10 = []{
++    std::array<std::uint64_t, 20> p{1};
++    for (int i = 1; i < 20; ++i) p[i] = p[i-1] * 10;
++    return p;
++}();
++
++inline bool can_round8(double v, int precision)
++{
++    return sizeof(double) == 8 && std::numeric_limits<double>::is_iec559 && precision == 8 &&
++           std::abs(v) > 1e-10 && std::abs(v) < 1e8;
++}
++
++inline Decimal8 round8(double v)
++{
 +    std::uint64_t bits;
 +    std::memcpy(&bits, &v, sizeof bits);
 +    const auto one = std::uint64_t{1} << 52;
@@ -1638,20 +1825,33 @@ new file mode 100644
 +    // The mantissa can raise this by at most one. Compare before rounding.
 +    // Use positive integer division (C++17 leaves negative shifts implementation-defined).
 +    int e = (exponent * 78913 + (11 << 18)) / (1 << 18) - 11;
-+    static constexpr auto pow10 = []{
-+        std::array<std::uint64_t, 20> p{1};
-+        for (int i = 1; i < 20; ++i) p[i] = p[i-1] * 10;
-+        return p;
-+    }();
 +    using Wide = unsigned __int128;
-+    Wide numerator = Wide(mantissa) * pow10[8-e];
++    Wide numerator = Wide(mantissa) * powers10[8-e];
 +    if (numerator >= (Wide(1000000000) << shift))
-+        numerator = Wide(mantissa) * pow10[8 - (++e)];
++        numerator = Wide(mantissa) * powers10[8 - (++e)];
 +    unsigned digits = numerator >> shift;
 +    const Wide rem = numerator - (Wide(digits) << shift);
 +    const Wide half = Wide(1) << (shift - 1);
 +    digits += rem > half || (rem == half && (digits & 1));
 +    if (digits == 1000000000) { digits = 100000000; ++e; }
++    return {digits, e};
++}
++#endif
++
++inline void append_value(std::string& text, double v, int precision)
++{
++#if defined(__SIZEOF_INT128__)
++    if (!can_round8(v, precision))
++#endif
++    {
++        // Called only for precision 1..17. Even -DBL_MAX fits.
++        char buf[64];
++        const int n = std::snprintf(buf, sizeof buf, " %.*e", precision, v);
++        text.append(buf, n);
++        return;
++    }
++#if defined(__SIZEOF_INT128__)
++    const auto [digits, e] = round8(v);
 +
 +    char buf[16];
 +    char* p = buf;
@@ -1764,13 +1964,14 @@ diff --git a/source/source_main/h0lite_frontend.cpp b/source/source_main/h0lite_
 new file mode 100644
 --- /dev/null
 +++ b/source/source_main/h0lite_frontend.cpp
-@@ -0,0 +1,1176 @@
+@@ -0,0 +1,1257 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// Copyright (C) 2026 HamGNN H0Lite contributors (2004huwa).
-+// Modified ABACUS frontend, updated 2026-12-15. See licenses/H0Lite-NOTICE.txt.
++// Modified ABACUS frontend, updated 2026-12-16. See licenses/H0Lite-NOTICE.txt.
 +// Case-oriented, dependency-free frontend for the standalone ABACUS H0Lite core.
 +
 +#include "source_main/h0lite_core.h"
++#include "source_main/h0lite_stream.h"
 +#include "source_main/h0lite_licenses.h"
 +
 +#include <algorithm>
@@ -1884,7 +2085,9 @@ new file mode 100644
 +std::string uncomment(const std::string& value)
 +{
 +    std::size_t end = value.size();
-+    const std::size_t slash = value.find("//");
++    std::size_t slash = value.find("//");
++    while (slash != std::string::npos && slash && !std::isspace(static_cast<unsigned char>(value[slash-1])))
++        slash = value.find("//", slash + 1);
 +    const std::size_t hash = value.find('#');
 +    if (slash != std::string::npos)
 +    {
@@ -2305,7 +2508,8 @@ new file mode 100644
 +
 +std::vector<Dependency> resolve_dependencies(const fs::path& case_dir,
 +                                             const fs::path& stru,
-+                                             const InputData& input)
++                                             const InputData& input,
++                                             std::string* basis_key)
 +{
 +    std::ifstream source(stru);
 +    if (!source)
@@ -2331,6 +2535,24 @@ new file mode 100644
 +    if (species.size() != orbitals.size())
 +    {
 +        throw std::runtime_error("LCAO STRU requires one NUMERICAL_ORBITAL file per species");
++    }
++    if (basis_key)
++    {
++        // Canonical dependencies, species order, UPF mode and effective
++        // parameters, independent of frame path and formatted output options.
++        std::ostringstream key;
++        for (const auto& s : species) key << quote(s) << '\n';
++        for (const auto& item : input.values)
++        {
++            const auto& k = item.first;
++            if (k == "out_mat_hs2" || k == "out_hsr" || k == "out_chg" ||
++                k == "stru_file" || k == "pseudo_dir" || k == "orbital_dir") continue;
++            key << quote(k);
++            for (const auto& v : item.second) key << ' ' << quote(v);
++            key << '\n';
++        }
++        *basis_key = key.str();
++        return {}; // The worker binds actual PP/NAO paths after ABACUS has parsed STRU.
 +    }
 +    const fs::path pseudo_dir = directory_parameter(case_dir, input, "pseudo_dir");
 +    const fs::path orbital_dir = directory_parameter(case_dir, input, "orbital_dir");
@@ -2593,7 +2815,7 @@ new file mode 100644
 +        std::cout << "H0LITE_REUSE " << case_dir << "\n";
 +        return 0;
 +    }
-+    const std::vector<Dependency> dependencies = resolve_dependencies(case_dir, stru, input);
++    const std::vector<Dependency> dependencies = resolve_dependencies(case_dir, stru, input, nullptr);
 +    const fs::path final_h0 = destination / "h0rs1_nao.csr";
 +    const fs::path final_s0 = destination / "s0r_nao.csr";
 +    if (exists_or_symlink(final_h0) || exists_or_symlink(final_s0))
@@ -2866,6 +3088,48 @@ new file mode 100644
 +    return failures == 0 ? 0 : 2;
 +}
 +
++// Private peer of hamgnn_memory.py, one request per frame. No ordinary
++// OUT.ABACUS directory, marker or matrix is read or created in this mode.
++int memory_worker(int channel, int threads, bool with_vl)
++{
++    if (threads > available_cpus()) throw std::invalid_argument("not enough CPUs for H0Lite worker");
++    set_threads(threads);
++    h0mem::send_text(channel, std::string("H0MEM1 ") + kH0LitePackageRevision);
++    while (true)
++    {
++        const fs::path root = h0mem::receive_text(channel);
++        if (root.empty()) return 0;
++        const fs::path stage = h0mem::receive_text(channel);
++        if (!root.is_absolute() || !stage.is_absolute() || !fs::is_empty(stage))
++            throw std::runtime_error("worker requires an absolute case and an empty temporary directory");
++        h0mem::Frame frame{channel};
++        fs::current_path(root);
++        const InputData input = parse_input(root / "INPUT");
++        validate_source_input(input);
++        const auto stru = root / input_value(input, "stru_file", "STRU");
++        file_record(stru);
++        if (!with_vl && parse_bool("out_mat_h_vl", input_value(input, "out_mat_h_vl", "0")))
++            throw std::runtime_error("INPUT requests Vl but model expects T+Vnl");
++        resolve_dependencies(root, stru, input, &frame.basis_key);
++        write_text_atomic(stage / "INPUT.h0lite", input.effective_text);
++        h0mem::run_frame((stage / "INPUT.h0lite").string(), stage.string(), with_vl, frame);
++        validate_backend(stage / "running_h0lite.log", with_vl);
++        file_record(stage / "INPUT.resolved");
++        if (frame.fd < 0) throw std::runtime_error("no H0 matrix buffer");
++        std::ostringstream reply;
++        reply << "{\"cache_hit\":" << (frame.hit ? "true" : "false")
++              << ",\"edges\":" << frame.edges << ",\"native\":" << frame.native
++              << ",\"bytes\":" << frame.bytes << ",\"threads\":" << threads
++              << ",\"operator_contract\":" << quote(with_vl ? kH0VlContract : kH0Contract)
++              << ",\"removed_output_keys\":" << array_json(input.removed_keys)
++              << ",\"dependencies\":[" << frame.dependencies << "]}";
++        // Only publish the descriptor for a finished and checked calculation.
++        fs::current_path("/");
++        h0mem::send_text(channel, reply.str());
++        h0mem::send_fd(channel, frame.fd);
++    }
++}
++
 +void print_license()
 +{
 +    std::cout << kH0LiteNoticeText
@@ -2885,10 +3149,27 @@ new file mode 100644
 +
 +} // namespace
 +
++void h0mem::Frame::add_dependency(const std::string& kind, const std::string& path)
++{
++    // Let the OS traverse symlinks before processing '..' in the declared path.
++    const auto declared = fs::absolute(path);
++    const auto file = file_record(fs::canonical(declared));
++    std::ostringstream key, record;
++    key << quote(kind) << ' ' << quote(file.path) << ' ' << file.size << ' ' << file.mtime_ns << '\n';
++    basis_key += key.str();
++    record << (dependencies.empty() ? "" : ",") << "{\"kind\":" << quote(kind)
++           << ",\"declared_path\":" << quote(declared.string()) << ",\"path\":" << quote(file.path)
++           << ",\"size\":" << file.size << ",\"mtime_ns\":" << file.mtime_ns << "}";
++    dependencies += record.str();
++}
++
 +int main(int argc, char** argv)
 +{
 +    try
 +    {
++        if (argc == 5 && std::string(argv[1]) == "--memory-worker")
++            return memory_worker(parse_nonnegative("socket", argv[2]), parse_positive("threads", argv[3]),
++                                 parse_bool("with-vl", argv[4]));
 +        const Cli cli = parse_cli(argc, argv);
 +        if (cli.show_help)
 +        {
@@ -2946,12 +3227,12 @@ new file mode 100644
 --- /dev/null
 +++ b/source/source_main/h0lite_licenses.h.in
 @@ -0,0 +1,13 @@
-+// H0Lite template by HamGNN contributors (2004huwa), updated 2026-12-15.
++// H0Lite template by HamGNN contributors (2004huwa), updated 2026-12-16.
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// Generated at configure time. Do not edit the generated header.
 +#pragma once
 +
-+inline constexpr const char kH0LitePackageRevision[] = "h0lite-v311-native-fft-20261215";
++inline constexpr const char kH0LitePackageRevision[] = "h0lite-v311-memory-20261216-r3";
 +inline constexpr const char kAbacusLicenseText[] = R"H0LABACUS(@H0LITE_ABACUS_LICENSE_TEXT@)H0LABACUS";
 +inline constexpr const char kGplLicenseText[] = R"H0LGPL(@H0LITE_GPL_LICENSE_TEXT@)H0LGPL";
 +inline constexpr const char kH0LiteNoticeText[] = R"H0LNOTICE(@H0LITE_NOTICE_TEXT@)H0LNOTICE";
@@ -2959,6 +3240,338 @@ new file mode 100644
 +inline constexpr const char kGccRuntimeLicenseText[] = R"H0LGCC(@H0LITE_GCC_RUNTIME_LICENSE_TEXT@)H0LGCC";
 +inline constexpr const char kMklLicenseText[] = R"H0LMKL(@H0LITE_MKL_LICENSE_TEXT@)H0LMKL";
 +inline constexpr const char kMklThirdPartyText[] = R"H0LMKL3P(@H0LITE_MKL_THIRD_PARTY_TEXT@)H0LMKL3P";
+diff --git a/source/source_main/h0lite_memory.h b/source/source_main/h0lite_memory.h
+new file mode 100644
+--- /dev/null
++++ b/source/source_main/h0lite_memory.h
+@@ -0,0 +1,224 @@
++// SPDX-License-Identifier: LGPL-3.0-or-later
++// Copyright (C) 2026 HamGNN H0Lite contributors (2004huwa), 2026-12-16.
++// Direct scalar, serial HContainer export to an empty, caller-owned memfd.
++#pragma once
++
++#include "source_main/h0lite_csr.h"
++
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <cfenv>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <map>
++#include <stdexcept>
++#include <system_error>
++#include <vector>
++#include <sys/mman.h>
++#include <unistd.h>
++
++namespace h0mem
++{
++struct Layout
++{
++    int pad;
++    float ry2ha;
++    std::vector<int> counts, slots, extra;
++};
++
++struct Result
++{
++    int64_t edges, native, bytes;
++};
++
++namespace detail
++{
++constexpr double threshold = 1.e-10;
++using Key = std::array<int, 5>; // Rx, Ry, Rz, atom_i, atom_j
++struct Block
++{
++    int64_t index = -1;
++    const double* h = nullptr;
++    const double* s = nullptr;
++};
++using Graph = std::map<Key, Block>;
++
++inline void check(bool ok, const char* message)
++{
++    if (!ok) throw std::invalid_argument(message);
++}
++
++// Match the CSR reader's decimal-to-double conversion before narrowing.
++inline double rounded(double value, int precision)
++{
++#if defined(__SIZEOF_INT128__)
++    if (h0lite_csr::can_round8(value, precision))
++    {
++        const auto [digits, exponent] = h0lite_csr::round8(value);
++        return (value < 0 ? -double(digits) : double(digits)) / double(h0lite_csr::powers10[8 - exponent]);
++    }
++#endif
++    char text[64];
++    std::snprintf(text, sizeof text, "%.*e", precision, value);
++    return std::strtod(text, nullptr);
++}
++
++inline std::vector<int> offsets(const Layout& l)
++{
++    check(!l.counts.empty() && l.counts.size() <= INT32_MAX && l.slots.size() <= INT32_MAX,
++          "invalid atom or AO count");
++    check(l.ry2ha > 0 && std::isfinite(l.ry2ha), "invalid Ry to Ha scale");
++    std::vector<int> begin(l.counts.size() + 1);
++    for (size_t i = 0; i < l.counts.size(); ++i)
++    {
++        const int n = l.counts[i];
++        check(n > 0 && n <= l.pad && n <= int(l.slots.size()) - begin[i], "invalid orbital count");
++        begin[i + 1] = begin[i] + n;
++        int last = -1;
++        for (int j = begin[i]; j < begin[i + 1]; ++j)
++        {
++            check(last < l.slots[j] && l.slots[j] < l.pad, "invalid or unsorted AO slots");
++            last = l.slots[j];
++        }
++    }
++    check(begin.back() == int(l.slots.size()), "AO slots and counts disagree");
++    return begin;
++}
++
++template <class Fn>
++inline void visit(const hamilt::HContainer<double>& matrix, const std::vector<int>& begin, Fn fn)
++{
++    check(matrix.get_nbasis() == begin.back(), "HContainer basis size mismatch");
++    const int nat = int(begin.size() - 1);
++    bool origin = false;
++    for (size_t a = 0; a < matrix.size_atom_pairs(); ++a)
++    {
++        const auto& pair = matrix.get_atom_pair(a);
++        const int i = pair.get_atom_i(), j = pair.get_atom_j();
++        check(i >= 0 && i < nat && j >= 0 && j < nat &&
++              pair.get_begin_row() == begin[i] && pair.get_begin_col() == begin[j] &&
++              pair.get_row_size() == begin[i + 1] - begin[i] &&
++              pair.get_col_size() == begin[j + 1] - begin[j], "HContainer AO layout mismatch");
++        for (size_t k = 0; k < pair.get_R_size(); ++k)
++        {
++            const auto r = pair.get_R_index(k);
++            check(r.x != INT32_MIN && r.y != INT32_MIN && r.z != INT32_MIN, "invalid translation");
++            origin |= r.x == 0 && r.y == 0 && r.z == 0;
++            const auto* data = pair.get_pointer(k);
++            check(data, "unallocated HContainer block");
++            fn(Key{r.x, r.y, r.z, i, j}, data);
++        }
++    }
++    check(origin, "missing R=0 translation");
++}
++} // namespace detail
++
++inline Result pack(int fd, const hamilt::HContainer<double>& h, const hamilt::HContainer<double>& s,
++                   int precision, const Layout& layout)
++{
++    using namespace detail;
++    check(precision >= 1 && precision <= 17 && std::fegetround() == FE_TONEAREST,
++          "expected precision 1..17 and round-to-nearest");
++    const auto begin = offsets(layout);
++    const int nat = int(layout.counts.size());
++    Graph graph;
++    for (int i = 0; i < nat; ++i) graph[{0, 0, 0, i, i}].index = i;
++    visit(h, begin, [&](const Key& key, const double* data) {
++        const int64_t count = int64_t(layout.counts[key[3]]) * layout.counts[key[4]];
++        if (std::any_of(data, data + count, [](double v) { return !(std::abs(v) <= threshold); }))
++            graph[key].h = data;
++    });
++    // CSR record order is lexicographic in R and then in the atom pair.
++    int64_t n = nat;
++    for (auto& item : graph)
++        if (item.second.index < 0) item.second.index = n++;
++    const int64_t native = n - nat;
++    check(layout.extra.size() % 5 == 0, "incomplete geometry edge");
++    for (size_t k = 0; k < layout.extra.size(); k += 5)
++    {
++        const int* q = layout.extra.data() + k;
++        check(q[0] >= 0 && q[0] < nat && q[1] >= 0 && q[1] < nat &&
++              q[2] != INT32_MIN && q[3] != INT32_MIN && q[4] != INT32_MIN &&
++              (q[0] != q[1] || q[2] || q[3] || q[4]), "invalid geometry edge");
++        check(!k || !std::lexicographical_compare(q, q + 5, q - 5, q), "unsorted geometry edges");
++        auto& block = graph[{q[2], q[3], q[4], q[0], q[1]}];
++        if (block.index < 0) block.index = n++;
++    }
++    // Look up S after adding geometry so S-only blocks survive where requested.
++    visit(s, begin, [&](const Key& key, const double* data) {
++        const auto it = graph.find(key);
++        if (it != graph.end()) it->second.s = data;
++    });
++
++    const int64_t edges = n - nat;
++    const int64_t width = int64_t(layout.pad) * layout.pad;
++    constexpr int64_t limit = std::numeric_limits<int64_t>::max();
++    check(edges <= limit / 48 && width <= (limit - 48 * edges) / 8 / n, "graph size overflow");
++    const int64_t bytes = 48 * edges + 8 * n * width;
++    std::vector<const Graph::value_type*> jobs(n);
++    for (const auto& item : graph) jobs[item.second.index] = &item;
++    const Graph& lookup = graph;
++
++    // Extending a new memfd supplies zeroed padding and absent matrix entries.
++    if (::ftruncate(fd, bytes) != 0)
++        throw std::system_error(errno, std::generic_category(), "ftruncate H0 graph");
++    void* base = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (base == MAP_FAILED)
++        throw std::system_error(errno, std::generic_category(), "mmap H0 graph");
++    auto* ei = static_cast<int64_t*>(base);
++    auto* inverse = ei + 2 * edges;
++    auto* shift = inverse + edges;
++    auto* hout = reinterpret_cast<float*>(shift + 3 * edges);
++    auto* sout = hout + n * width;
++    int missing = 0, invalid = 0;
++#pragma omp parallel for schedule(static) reduction(|:missing,invalid)
++    for (int64_t b = 0; b < n; ++b)
++    {
++        const Key& key = jobs[b]->first;
++        const Block& block = jobs[b]->second;
++        const int i = key[3], j = key[4];
++        if (b >= nat)
++        {
++            const int64_t e = b - nat;
++            const auto reverse = lookup.find({-key[0], -key[1], -key[2], j, i});
++            if (reverse == lookup.end() || (e < native) != (reverse->second.index - nat < native))
++                missing = 1;
++            else
++                inverse[e] = reverse->second.index - nat;
++            ei[e] = i;
++            ei[edges + e] = j;
++            std::copy_n(key.data(), 3, shift + 3 * e);
++        }
++        for (int m = 0; m < 2; ++m)
++        {
++            const double* src = m ? block.s : block.h;
++            if (!src) continue;
++            const float scale = m ? 1.f : layout.ry2ha;
++            auto* dst = (m ? sout : hout) + b * width;
++            for (int row = begin[i]; row < begin[i + 1]; ++row)
++            {
++                auto* out = dst + int64_t(layout.slots[row]) * layout.pad;
++                for (int col = begin[j]; col < begin[j + 1]; ++col)
++                {
++                    const double value = *src++;
++                    if (std::abs(value) <= threshold) continue;
++                    if (!std::isfinite(value)) { invalid = 1; continue; }
++                    const float v = float(rounded(value, precision)) * scale;
++                    invalid |= !std::isfinite(v);
++                    out[layout.slots[col]] = v + 0.f;
++                }
++            }
++        }
++    }
++    if (::munmap(base, bytes) != 0)
++        throw std::system_error(errno, std::generic_category(), "munmap H0 graph");
++    check(!missing, "missing inverse edge in H0 or added geometry");
++    check(!invalid, "non-finite float32 graph value");
++    return {edges, native, bytes};
++}
++} // namespace h0mem
+diff --git a/source/source_main/h0lite_stream.h b/source/source_main/h0lite_stream.h
+new file mode 100644
+--- /dev/null
++++ b/source/source_main/h0lite_stream.h
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: LGPL-3.0-or-later
++// Copyright (C) 2026 HamGNN H0Lite contributors (2004huwa).
++// H0Lite standalone worker protocol, 2026-12-16.
++// A single caller on the same Linux host. The native code never loads Python.
++#pragma once
++#include "source_main/h0lite_core.h"
++#include <cerrno>
++#include <cstdint>
++#include <cstring>
++#include <stdexcept>
++#include <system_error>
++#include <sys/socket.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++namespace h0mem
++{
++inline Frame::~Frame() { if (fd >= 0) ::close(fd); }
++
++inline void send_bytes(int s, const void* src, size_t n)
++{
++    auto p = static_cast<const char*>(src);
++    while (n)
++    {
++        const ssize_t sent = ::send(s, p, n, MSG_NOSIGNAL);
++        if (sent < 0 && errno == EINTR) continue;
++        if (sent <= 0) throw std::system_error(errno, std::generic_category(), "send H0Lite metadata");
++        p += sent;
++        n -= sent;
++    }
++}
++
++inline void read_bytes(int s, void* dst, size_t n)
++{
++    auto p = static_cast<char*>(dst);
++    while (n)
++    {
++        const ssize_t count = ::recv(s, p, n, 0);
++        if (count < 0 && errno == EINTR) continue;
++        if (count <= 0) throw std::runtime_error("H0Lite client disconnected");
++        p += count;
++        n -= count;
++    }
++}
++
++inline void send_text(int s, const std::string& text)
++{
++    if (text.size() > UINT32_MAX) throw std::length_error("H0Lite metadata too large");
++    const uint32_t n = text.size();
++    send_bytes(s, &n, sizeof n);
++    send_bytes(s, text.data(), n);
++}
++
++inline std::string receive_text(int s)
++{
++    uint32_t n;
++    read_bytes(s, &n, sizeof n);
++    std::string text(n, '\0');
++    read_bytes(s, text.data(), n);
++    return text;
++}
++
++// One new anonymous allocation per frame. No filesystem path, tmpfs quota,
++// or buffer reuse while torch tensors of an older frame can still be live.
++inline int new_mapping()
++{
++#ifdef SYS_memfd_create
++    constexpr long memfd_call = SYS_memfd_create;
++#elif defined(__x86_64__)
++    constexpr long memfd_call = 319; // Linux x86_64 with pre-3.17 syscall headers.
++#else
++#error "H0Lite memory worker needs Linux memfd_create"
++#endif
++    const int fd = int(::syscall(memfd_call, "h0lite-graph", 1U /* MFD_CLOEXEC */));
++    if (fd < 0) throw std::system_error(errno, std::generic_category(), "memfd_create");
++    return fd;
++}
++
++inline void send_fd(int socket, int fd)
++{
++    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
++    char ok = 'G';
++    iovec payload{&ok, 1};
++    msghdr msg{};
++    msg.msg_iov = &payload;
++    msg.msg_iovlen = 1;
++    msg.msg_control = control;
++    msg.msg_controllen = sizeof control;
++    auto* header = CMSG_FIRSTHDR(&msg);
++    header->cmsg_level = SOL_SOCKET;
++    header->cmsg_type = SCM_RIGHTS;
++    header->cmsg_len = CMSG_LEN(sizeof(int));
++    std::memcpy(CMSG_DATA(header), &fd, sizeof fd);
++    ssize_t sent;
++    do { sent = ::sendmsg(socket, &msg, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
++    if (sent != 1) throw std::system_error(errno, std::generic_category(), "send H0Lite graph fd");
++}
++} // namespace h0mem
 diff --git a/source/source_main/licenses/ABACUS-LGPL-3.0.txt b/source/source_main/licenses/ABACUS-LGPL-3.0.txt
 new file mode 100644
 index 0000000..0a04128
@@ -3925,10 +4538,10 @@ diff --git a/source/source_main/licenses/H0Lite-NOTICE.txt b/source/source_main/
 new file mode 100644
 --- /dev/null
 +++ b/source/source_main/licenses/H0Lite-NOTICE.txt
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,51 @@
 +ABACUS H0Lite: modified ABACUS source, not an official ABACUS release
-+Package revision: h0lite-v311-native-fft-20261215
-+Modification date: 2026-12-15
++Package revision: h0lite-v311-memory-20261216-r3
++Modification date: 2026-12-16
 +Modifications by: HamGNN H0Lite contributors (2004huwa)
 +Copyright (C) 2026 HamGNN H0Lite contributors for their additions.
 +
@@ -3948,14 +4561,17 @@ new file mode 100644
 +The 2026-12-15 update reuses radial and angular terms and projector overlaps,
 +balances orbital work and formats real-space CSR blocks in parallel.
 +The log includes the UPF valence of each species for graph construction.
++The 2026-12-16 update adds a same-host memory worker, sharing the numerical
++and formatting code with the file exporter, with per-frame state reset and
++reuse of compatible orbital and two-center integral tables.
 +The previous imported ORB_gen_tables/ORB_table_phi/ORB_table_beta modules have
 +been removed; the separate historical 3.5.3 archive remains unchanged.
 +The trimmed package omits unused code and the optional MemCheckDeluxe debug
 +header. See SOURCE_INFO.md and the maintenance patch for details.
 +
 +Project source and build instructions:
-+https://github.com/2004huwa/HamGNN/tree/feat/abacus-311-adaptation/DFT_interfaces/abacus/abacus_H0_export
-+Upstream integration: https://github.com/QuantumLab-ZY/HamGNN/pull/113
++https://github.com/QuantumLab-ZY/HamGNN/tree/main/DFT_interfaces/abacus/abacus_H0_export
++In-memory interface and export changes: https://github.com/QuantumLab-ZY/HamGNN/pull/124
 +Source package: abacus-h0lite-v311_source.tar.gz
 +
 +There is NO WARRANTY; see the accompanying GPL and LGPL license texts.

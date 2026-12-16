@@ -4,7 +4,7 @@ H0Lite is a modified subset of ABACUS 3.11.0-beta8, not an official ABACUS
 release. Upstream: https://github.com/deepmodeling/abacus-develop, commit
 `d88b719ea287e13b0e133eb57b8e16baa5361fa6`.
 
-Modification date: **2026-12-15**. Package revision: `h0lite-v311-native-fft-20261215`.
+Modification date: **2026-12-16**. Package revision: `h0lite-v311-memory-20261216-r3`.
 Modifications by HamGNN H0Lite contributors (2004huwa); copyright (C) 2026 for
 their additions. Original authors' copyright and license notices are retained.
 ABACUS is licensed under LGPLv3; the new H0Lite code is LGPL-3.0-or-later.
@@ -28,6 +28,11 @@ timers. The FFT revision retains that CSR format and precision.
 
 The 2026-12-15 update reuses two-center terms and orbital projections, balances
 work across OpenMP threads and formats real-space CSR blocks in parallel.
+
+The 2026-12-16 changes add a Linux in-memory graph worker. It reuses
+compatible orbital and two-center tables, resets per-frame parameters and
+shares the CSR rounding and unit-cell formatting code with the file path.
+The new worker headers are included in the source archive and full-tree patch.
 
 ## Source and binary distribution
 
