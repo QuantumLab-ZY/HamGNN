@@ -41,9 +41,19 @@ diagonalizations = 0
 Hartree、交换关联、DFT+U、EXX、DeePKS 等密度或电子态相关项始终不进入
 H0。
 
+### 从结构直接预测哈密顿量
+
+同一份可执行文件支持 CSR 导出和内存推理。要跳过矩阵和图文件，将
+`HAMGNN_H0_MEMORY` 设为编译得到的 `abacus_h0` 绝对路径，再从模型环境调用
+HamGNN 仓库的 `DFT_interfaces/abacus/hamgnn_memory.py`。工作进程由 Python
+管理，使用 Linux 的 `memfd_create` 和本机 Unix 文件描述符传递。每帧独立持有
+矩阵缓冲。长轨迹只复用兼容的数值轨道与双中心积分表，每帧重建邻域和矩阵。
+输入要求、模型配置和预取示例见上层 ABACUS 接口中文说明。下文的命令仍会
+正常导出 CSR 文件。
+
 ### FFT 默认路径与历史兼容性
 
-`h0lite-v311-native-fft-20261124` 使用 ABACUS 3.11 原生 FFT 两中心积分表
+`h0lite-v311-memory-20261216-r3` 使用 ABACUS 3.11 原生 FFT 两中心积分表
 和原生非局域投影子耦合。该积分路径与 HamGNN 自
 [2025 年 9 月更新](https://github.com/QuantumLab-ZY/HamGNN/commit/65b16478aa867225eaff661bf4add4b8e2ceb4ac)
 随附的 ABACUS 3.5.3 导出器的 CMake 默认配置一致
@@ -60,6 +70,25 @@ H0。
 
 完成标记的 generator 为 `ABACUS-3.11-H0Lite-native-fft-v4`，
 旧生成器的标记会被拒绝。切换生成器时使用新的 case 或输出目录。
+
+### 并行构造矩阵与输出
+
+2026 年 12 月更新复用同一积分表、元素对和位移对应的径向积分与实心球谐函数。
+每个相邻周期镜像的轨道投影只计算一次，各矩阵行共享结果。存储按实际基组和
+投影子数量分配，保留非对角耦合与原有累加次序。
+
+写出时并行格式化各平移块，按原顺序输出并保留空块。稀疏条件仍为
+`abs(value) > 1e-10`。默认精度 8 下，支持 128 位整数的编译器可对常见数值
+直接从双精度二进制值舍入。其余数值及 1 至 17 范围内的其他精度使用标准科学计数格式。
+精度超出该范围或舍入模式非默认时，回退到 3.11 原写出程序。
+`out_hsr` 和 `out_mat_hs2` 的解析规则保持不变。相同 v4 标记的已完成算例
+仍可复用，测量性能时请使用新的输出目录。
+
+两中心积分缓存只在独立源码包中启用。完整 ABACUS 开发补丁保留普通 DFT
+共享的两中心积分器行为。
+
+新导出的 `running_h0lite.log` 按 STRU 物种顺序逐项记录 UPF 的
+`valence electrons`，供没有 SCF 日志的算例在转图时使用。
 
 ## 输入要求
 
@@ -79,8 +108,9 @@ STRU、赝势和轨道也可由 INPUT 中的 `stru_file`、`pseudo_dir`、
 
 程序使用 ABACUS 3.11 的 INPUT/STRU/UPF/轨道解析。H0/S0 使用原生
 FFT 两中心积分，可选 Vl 使用 3.11 的局域势积分。旧
-3.10 INPUT 中已取消注册的 `out_interval` 会被删除，其余参数保持不变并
-保存为 `INPUT.resolved`。`KPT` 不参与实空间 H0/S0 构造。CSR 精度来自
+3.10 的纯输出选项 `out_interval` 和 `out_bandgap` 已在 3.11 中取消注册。
+H0Lite 仅在临时输入中跳过这两项，在完成标记中记录跳过的键，并保留
+原始 INPUT 和解析后的 `INPUT.resolved`。`KPT` 不参与实空间 H0/S0 构造。CSR 精度来自
 INPUT 的 `out_hsr`，旧参数 `out_mat_hs2` 仍按 3.11 别名规则解析。3.11
 CSR 自带晶格、元素和坐标信息，图数据生成不需要另外读取 STRU。
 
