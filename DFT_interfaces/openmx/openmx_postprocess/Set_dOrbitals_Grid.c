@@ -203,7 +203,8 @@ double Set_dOrbitals_Grid(int Cnt_kind)
 }
 
 // added by YTLee
-double Set_dOrbitals_Grid_xyz(int Cnt_kind,int xyz) // type = 0,1=x,2=y,3=z
+// for the atoms first..last (local indices)
+double Set_dOrbitals_Grid_range(int Cnt_kind,int xyz,int first,int last) // type = 0,1=x,2=y,3=z
 {
   int i,j,n,Mc_AN,Gc_AN,Cwan,NO0,GNc,GRc;
   int Gh_AN,Mh_AN,Rnh,Hwan,NO1,Nog,h_AN;
@@ -231,7 +232,7 @@ double Set_dOrbitals_Grid_xyz(int Cnt_kind,int xyz) // type = 0,1=x,2=y,3=z
                 Calculate orbitals on grids
   *****************************************************/
 
-  for (Mc_AN=1; Mc_AN<=Matomnum; Mc_AN++){
+  for (Mc_AN=first; Mc_AN<=last; Mc_AN++){
 
     dtime(&Stime_atom);
 
@@ -305,4 +306,9 @@ double Set_dOrbitals_Grid_xyz(int Cnt_kind,int xyz) // type = 0,1=x,2=y,3=z
   time0 = TEtime - TStime;
 
   return time0;
+}
+
+double Set_dOrbitals_Grid_xyz(int Cnt_kind,int xyz)
+{
+  return Set_dOrbitals_Grid_range(Cnt_kind,xyz,1,Matomnum);
 }

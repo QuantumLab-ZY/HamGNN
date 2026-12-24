@@ -102,6 +102,26 @@ To install `openmx_postprocess`:
    - Set `CMPLR_ROOT` to the Intel compiler path.
 After modifying the `makefile`, execute `make` to generate the executable programs: `openmx_postprocess` and `read_openmx`.
 
+#### Building from an installed HamGNN
+The sources are part of the installed package. This builds them with GCC, OpenMPI, OpenBLAS, ScaLAPACK, FFTW and GSL, without a source checkout and without editing the `makefile`:
+```bash
+# Debian/Ubuntu: apt install gfortran make openmpi-bin libopenmpi-dev libopenblas-dev \
+#                liblapack-dev libscalapack-openmpi-dev libfftw3-dev libgsl-dev
+build_openmx_postprocess --toolchain gnu --prefix ~/openmx_tools --build-dir /tmp/openmx_build
+```
+The programs are installed in `~/openmx_tools/bin`. Without `--toolchain`, the settings of the `makefile` are used; `--cc`, `--fc` and `--lib` replace them one by one. A second call with the same HamGNN commit, sources, options and compilers keeps the programs.
+
+Optional settings, all off by default:
+
+| Option | `make` variable | Effect |
+| --- | --- | --- |
+| `--nabla original` | (target `openmx_postprocess_nabla`) | Also builds `openmx_postprocess_nabla`. In addition to `overlap.scfout` it writes `nabla.bin`: the matrix elements `<∇φ_i\|φ_j>` and `<φ_i\|φ_j>` of the atomic orbitals in double precision, which some calculations based on the predicted Hamiltonian need. Run it on one MPI rank. The format is described in `Dump_NablaMatrixElements.c`. |
+| `--nabla openmp` | `NABLA=openmp` | The same, with gradients integrated in parallel, by the number of threads given with OpenMX's option `-nt`, and with less memory. The values are identical for any number of threads. |
+| `--skip-unused-integrals` | `SKIP_UNUSED_INTEGRALS=1` | Does not integrate the position and momentum matrices, which HamGNN does not read. `overlap.scfout` contains zeros for them. |
+| `--phase-timings` | `PHASE_TIMINGS=1` | Prints the wall time of each phase as `HAMGNN_PHASE {...}` and `HAMGNN_GRADIENT {...}`, with JSON values. |
+
+The programs are derived from OpenMX and are, like it, distributed under the GNU General Public License version 3 (see `LICENSE`).
+
 ## 3. HamGNN Installation Steps
 ### Step One: Install Conda Environment
 To avoid library version conflicts, create an environment using the YAML configuration file provided by HamGNN:

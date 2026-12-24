@@ -21,13 +21,26 @@ setup(
     python_requires=">=3.9",
     packages=find_packages(),
     package_dir={},
-    package_data={'': ['*.npz', '*.json'],},
+    package_data={
+        '': ['*.npz', '*.json'],
+        # Sources for DFT_interfaces.openmx.build_postprocess, which has the
+        # same patterns. The prebuilt programs next to them are left out.
+        'DFT_interfaces.openmx': [
+            'openmx_postprocess/makefile',
+            'openmx_postprocess/*.c',
+            'openmx_postprocess/*.h',
+            'openmx_postprocess/*.f90',
+            'openmx_postprocess/elpa-2018.05.001/*.F90',
+            'openmx_postprocess/elpa-2018.05.001/*.h',
+        ],
+    },
     entry_points={
         "console_scripts": [
             "HamGNN2.0 = hamgnn.main:HamGNN",
             "band_cal = DFT_interfaces.openmx.band_cal:main",
             "graph_data_gen = DFT_interfaces.openmx.graph_data_gen:main",
-            "poscar2openmx = DFT_interfaces.openmx.poscar2openmx:main"
+            "poscar2openmx = DFT_interfaces.openmx.poscar2openmx:main",
+            "build_openmx_postprocess = DFT_interfaces.openmx.build_postprocess:main"
         ]
     },
     install_requires=[
@@ -44,6 +57,6 @@ setup(
         "lmdb"
     ],
     license="MIT",
-    license_files="LICENSE",
+    license_files=["LICENSE"],
     zip_safe=False,
 )
