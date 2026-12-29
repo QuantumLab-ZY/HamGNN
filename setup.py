@@ -19,10 +19,12 @@ setup(
     download_url="",
     author="Yang Zhong",
     python_requires=">=3.9",
-    packages=find_packages(),
-    package_dir={},
+    # The Uni-HamGNN scripts are installed as they are, in hamgnn/uni_hamgnn.
+    packages=find_packages() + ['hamgnn.uni_hamgnn'],
+    package_dir={'hamgnn.uni_hamgnn': 'Uni-HamGNN'},
     package_data={
         '': ['*.npz', '*.json'],
+        'hamgnn.uni_hamgnn': ['Input.yaml'],
         # Sources for DFT_interfaces.openmx.build_postprocess, which has the
         # same patterns. The prebuilt programs next to them are left out.
         'DFT_interfaces.openmx': [
