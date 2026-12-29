@@ -30,6 +30,13 @@ static void Output( FILE *fp, char *inputfile );
 static void Calc_OLPpo();
 static void Calc_OLPmo();
 
+#ifdef HAMGNN_SKIP_UNUSED_INTEGRALS
+/* OLPpo and OLPmo are not integrated: write zeros. */
+#define OLP_VALUES(n) ((double*)calloc((n),sizeof(double)))
+#else
+#define OLP_VALUES(n) ((double*)malloc(sizeof(double)*(n)))
+#endif
+
 /* Modified by N. Yamaguchi ***/
 double ******OLPpo;
 double *****OLPmo;
@@ -93,7 +100,7 @@ void SCF2File(char *mode, char *inputfile)
 
 	  OLPpo[direction][order][Mc_AN][h_AN] = (double**)malloc(sizeof(double*)*tno0);
 	  for (i=0; i<tno0; i++){
-	    OLPpo[direction][order][Mc_AN][h_AN][i] = (double*)malloc(sizeof(double)*tno1);
+	    OLPpo[direction][order][Mc_AN][h_AN][i] = OLP_VALUES(tno1);
 	  }
 	}
       }
@@ -133,7 +140,7 @@ void SCF2File(char *mode, char *inputfile)
 
 	OLPmo[direction][Mc_AN][h_AN] = (double**)malloc(sizeof(double*)*tno0);
 	for (i=0; i<tno0; i++){
-	  OLPmo[direction][Mc_AN][h_AN][i] = (double*)malloc(sizeof(double)*tno1);
+	  OLPmo[direction][Mc_AN][h_AN][i] = OLP_VALUES(tno1);
 	}
       }
     }
@@ -165,11 +172,13 @@ void SCF2File(char *mode, char *inputfile)
     if (succeed_open==1){
       if (myid==Host_ID) printf("Save the scfout file (%s)\n",fname);
 
+#ifndef HAMGNN_SKIP_UNUSED_INTEGRALS
       /* matrix elements for position operator */
       Calc_OLPpo();
 
       /* matrix elements for momentum operator */
       Calc_OLPmo();
+#endif
 
       Output( fp, inputfile );
 

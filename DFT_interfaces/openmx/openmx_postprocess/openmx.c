@@ -68,6 +68,24 @@
 #include "mpi.h"
 #include <omp.h>
 
+#ifdef HAMGNN_PHASE_TIMINGS
+#define HAMGNN_PHASE(label, statement) do { \
+  double phase_start, phase_stop; \
+  dtime(&phase_start); \
+  statement; \
+  dtime(&phase_stop); \
+  printf("HAMGNN_PHASE {\"phase\":\"%s\",\"wall_s\":%.9f}\n", \
+         label, phase_stop - phase_start); \
+  fflush(stdout); \
+} while (0)
+#else
+#define HAMGNN_PHASE(label, statement) do { statement; } while (0)
+#endif
+
+#ifdef HAMGNN_EXPORT_NABLA
+void Dump_NablaMatrixElements(const char *path);
+#endif
+
 #include "tran_prototypes.h"
 #include "tran_variables.h"
 #include "Inputtools.h"
@@ -777,9 +795,13 @@ int main(int argc, char *argv[])
           printf("\n Calculate S and H0 ...\n");
         CompTime[myid][3] += DFT(MD_iter, (MD_iter - 1) % orbitalOpt_per_MDIter + 1);
         Set_initial_Hamiltonian("stdout", 1, 0, H0, HNL, H);
-        Set_Orbitals_Grid(0);
+        HAMGNN_PHASE("orbital_grid", Set_Orbitals_Grid(0));
+#ifdef HAMGNN_EXPORT_NABLA
+        HAMGNN_PHASE("gradient", Calc_NabraMatrixElements());
+        HAMGNN_PHASE("gradient_export", Dump_NablaMatrixElements("nabla.bin"));
+#endif
         if (HS_fileout == 1)
-          SCF2File("write", argv[1]);
+          HAMGNN_PHASE("scfout", SCF2File("write", argv[1]));
         if (myid == Host_ID)
           printf("\n Finish calculating S & H0\n");
         MPI_Barrier(MPI_COMM_WORLD);

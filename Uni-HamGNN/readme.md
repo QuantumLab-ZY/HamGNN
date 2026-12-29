@@ -287,6 +287,8 @@ soc_switch: True # True for SOC, False for non-SOC Hamiltonian
 3. Run the prediction script:
    ```bash
    python Uni-HamiltonianPredictor.py --config Input.yaml
+   # or, from an installed HamGNN:
+   python "$(python -c 'import hamgnn; print(hamgnn.__path__[0])')/uni_hamgnn/Uni-HamiltonianPredictor.py" --config Input.yaml
    ```
 
 4. Check the output files in your specified `output_dir`:

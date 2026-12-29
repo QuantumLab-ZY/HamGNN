@@ -84,6 +84,43 @@ LIB = ${CMPLR_ROOT}/linux/compiler/lib/intel64_lin/libiomp5.a ${MKLROOT}/lib/int
 #
 
 
+#
+# Optional settings. None of them changes a plain `make`.
+#
+# TOOLCHAIN=gnu            GCC and OpenMPI with OpenBLAS, ScaLAPACK, FFTW and GSL from
+#                          the system, instead of the Intel settings above. CC, FC and
+#                          LIB can still be given on the command line of make.
+# SKIP_UNUSED_INTEGRALS=1  Do not integrate the position and momentum matrices, which
+#                          HamGNN does not read. overlap.scfout has zeros for them.
+# PHASE_TIMINGS=1          Print the wall time of each phase (lines with HAMGNN_PHASE).
+# NABLA=original|openmp    How openmx_postprocess_nabla integrates the gradients:
+#                          with OpenMX's routine (default) or with the faster,
+#                          memory-bounded one, which gives the same values.
+#
+ifeq ($(TOOLCHAIN),gnu)
+CC = mpicc -O2 -fcommon -fopenmp -I/usr/include -DDERIVATIVE
+FC = mpifort -O2 -fopenmp -fallow-argument-mismatch -I/usr/include
+LIB = -lscalapack-openmpi -lopenblas -lfftw3 -lgfortran -lmpi_usempif08 -lmpi_usempi_ignore_tkr -lmpi_mpifh -lmpi -lgsl -lgslcblas -fopenmp -lpthread -lm -ldl
+else ifneq ($(TOOLCHAIN),)
+$(error Unknown TOOLCHAIN '$(TOOLCHAIN)': use gnu, or leave it out)
+endif
+
+NABLA = original
+ifeq ($(NABLA),original)
+NABLA_OBJ = NabraMatrixElements.o
+else ifeq ($(NABLA),openmp)
+NABLA_OBJ = NablaMatrixElements_OpenMP.o
+else
+$(error Unknown NABLA '$(NABLA)': use original or openmp)
+endif
+
+ifeq ($(SKIP_UNUSED_INTEGRALS),1)
+SCFOUT_DEFS = -DHAMGNN_SKIP_UNUSED_INTEGRALS
+endif
+ifeq ($(PHASE_TIMINGS),1)
+TIMING_DEFS = -DHAMGNN_PHASE_TIMINGS
+endif
+
 CFLAGS  = -g 
 
 OBJS    = openmx.o openmx_common.o Input_std.o Inputtools.o init.o LU_inverse.o ReLU_inverse.o \
@@ -190,6 +227,15 @@ openmx_postprocess: $(OBJS)
 	$(CC) -O2 read_openmx.c -o read_openmx
 
 #
+# The same program, also writing the gradient and overlap matrices of the
+# orbitals to nabla.bin. It runs on one MPI rank.
+#
+OBJS_NABLA = $(filter-out openmx.o NabraMatrixElements.o,$(OBJS)) openmx_nabla.o Dump_NablaMatrixElements.o $(NABLA_OBJ)
+
+openmx_postprocess_nabla: $(OBJS_NABLA)
+	$(CC) $(OBJS_NABLA) $(STACK) $(LIB) -lm -o openmx_postprocess_nabla
+
+#
 #
 # all
 #
@@ -199,7 +245,13 @@ all: $(PROG) $(UTIL)
 	cp $(PROG) $(UTIL) $(DESTDIR)/
 
 openmx.o: openmx.c openmx_common.h tran_variables.h tran_prototypes.h 
-	$(CC) -c openmx.c
+	$(CC) $(TIMING_DEFS) -c openmx.c
+openmx_nabla.o: openmx.c openmx_common.h tran_variables.h tran_prototypes.h 
+	$(CC) $(TIMING_DEFS) -DHAMGNN_EXPORT_NABLA -c openmx.c -o openmx_nabla.o
+Dump_NablaMatrixElements.o: Dump_NablaMatrixElements.c openmx_common.h
+	$(CC) -c Dump_NablaMatrixElements.c
+NablaMatrixElements_OpenMP.o: NablaMatrixElements_OpenMP.c openmx_common.h
+	$(CC) $(TIMING_DEFS) -c NablaMatrixElements_OpenMP.c
 openmx_common.o: openmx_common.c openmx_common.h
 	$(CC) -c openmx_common.c
 Input_std.o: Input_std.c openmx_common.h Inputtools.h tran_prototypes.h 
@@ -557,7 +609,7 @@ init_alloc_first.o: init_alloc_first.c openmx_common.h
 File_CntCoes.o: File_CntCoes.c openmx_common.h
 	$(CC) -c File_CntCoes.c
 SCF2File.o: SCF2File.c openmx_common.h
-	$(CC) -c SCF2File.c
+	$(CC) $(SCFOUT_DEFS) -c SCF2File.c
 Cutoff.o: Cutoff.c openmx_common.h
 	$(CC) -c Cutoff.c
 Voronoi_Charge.o: Voronoi_Charge.c openmx_common.h
@@ -659,7 +711,7 @@ install: $(PROG)
 #
 
 clean:
-	rm -f $(PROG) $(OBJS) $(OBJS_jx) $(UTIL) *.o *.mod *.dbg 
+	rm -f openmx_postprocess_nabla $(PROG) $(OBJS) $(OBJS_jx) $(UTIL) *.o *.mod *.dbg 
 
 #
 #
