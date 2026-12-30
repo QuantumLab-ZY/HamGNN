@@ -66,11 +66,11 @@ According to recent research advances, HamGNN has been extended to a universal m
 
 ## 2. Environment Configuration Requirements
 ### Python Environment
-The HamGNN framework supports Python 3.9 and later and depends on Lightning 2.5 and the following key Python libraries:
+The HamGNN framework supports Python 3.9 and later and depends on Lightning 2.5 or 2.6 and the following key Python libraries. Lightning 2.6.6 is recommended, because earlier versions can run code from an untrusted checkpoint ([CVE-2026-58659](https://github.com/advisories/GHSA-qqmf-gpg7-g8gw)). It requires Python 3.10 or later.
 - `numpy == 1.21.2`
 - `PyTorch == 2.5.0`
 - `PyTorch Geometric == 2.6.1`
-- `lightning>=2.5,<2.6` (imported from `lightning.pytorch`)
+- `lightning>=2.5,<2.7` (imported from `lightning.pytorch`)
 - `e3nn == 0.5.0`
 - `pymatgen == 2022.3.7`
 - `tensorboard == 2.8.0`

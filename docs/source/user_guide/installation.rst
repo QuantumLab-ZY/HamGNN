@@ -5,12 +5,12 @@ Environment Configuration and Installation
 Python Environment
 ==================
 
-HamGNN supports Python 3.9 and later and depends on Lightning 2.5 and the following key Python libraries:
+HamGNN supports Python 3.9 and later and depends on Lightning 2.5 or 2.6 and the following key Python libraries:
 
 - ``numpy == 1.21.2``
 - ``PyTorch == 2.5.0``
 - ``PyTorch Geometric == 2.6.1``
-- ``lightning >= 2.5, < 2.6`` (imported from ``lightning.pytorch``)
+- ``lightning >= 2.5, < 2.7`` (imported from ``lightning.pytorch``)
 - ``e3nn == 0.5.0``
 - ``pymatgen == 2022.3.7``
 - ``tensorboard == 2.8.0``
