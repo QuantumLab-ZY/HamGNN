@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.nn import functional as F
 import lightning.pytorch as pl
+from packaging.version import Version
 from typing import List, Dict, Union, Callable, Optional, Any
 
 from ..utils.visualization import scatter_plot
@@ -120,7 +121,10 @@ class Model(pl.LightningModule):
 
     def on_load_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
         """Preserve top-level epoch counters from pre-1.6 checkpoints."""
-        if "legacy_pytorch-lightning_version" not in checkpoint:
+        # Lightning records this key for every checkpoint of an older version.
+        # Only those before 1.6 need the repair; newer ones have their counters.
+        version = checkpoint.get("legacy_pytorch-lightning_version")
+        if version is None or Version(version) >= Version("1.6.0"):
             return
 
         fit_loop = checkpoint.get("loops", {}).get("fit_loop")
