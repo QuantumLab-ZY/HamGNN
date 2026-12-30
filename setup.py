@@ -33,7 +33,7 @@ setup(
     install_requires=[
         "numpy",
         "torch",
-        "lightning>=2.5,<2.6",
+        "lightning>=2.5,<2.7",
         "torch_geometric",
         "e3nn",
         "pymatgen",
